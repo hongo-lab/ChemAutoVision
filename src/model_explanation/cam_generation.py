@@ -199,7 +199,7 @@ def validate_heatmap(
     return array
 
 
-def scorecam_white_baseline(
+def scorecam(
     cam_model: tf.keras.Model,
     backbone: tf.keras.Model,
     inputs: np.ndarray,
@@ -208,7 +208,16 @@ def scorecam_white_baseline(
     task_type: str,
     batch_size: int = 32,
 ) -> np.ndarray:
-    """Compute Score-CAM using the white molecular-image background."""
+    """Compute Score-CAM as defined in Wang et al. (CVPRW 2020).
+
+    The normalized, upsampled activation maps are used only as masks for the
+    model inputs.  Because the molecular images have a white background, masked
+    regions are replaced with a white baseline instead of the paper's zero
+    baseline.  Channel weights are a softmax over all masked-input target scores,
+    and the final CAM is the weighted sum of the original activation maps
+    followed by ReLU and upsampling.  Regression retains the analogous raw-output
+    extension used by this project.
+    """
     if backbone is None:
         raise ValueError(
             "ScoreCAM requires an explicit convolutional backbone; "
@@ -229,27 +238,29 @@ def scorecam_white_baseline(
         predictions = np.asarray(cam_model(batch, training=False)).reshape(-1)
         if task_type == "regression":
             return predictions.astype(np.float32)
-        if target_class == 1:
-            return predictions.astype(np.float32)
-        if target_class == 0:
-            return (1.0 - predictions).astype(np.float32)
-        raise ValueError("classification ScoreCAM requires target_class 0 or 1")
+        if task_type == "classification":
+            if target_class == 1:
+                return predictions.astype(np.float32)
+            if target_class == 0:
+                return (1.0 - predictions).astype(np.float32)
+            raise ValueError("classification ScoreCAM requires target_class 0 or 1")
+        raise ValueError(f"unsupported task_type: {task_type!r}")
 
-    white = np.ones((1, height, width, 3), dtype=np.float32)
-    baseline_score = float(scores(white)[0])
-    cam = np.zeros((height, width), dtype=np.float32)
+    baseline = np.ones_like(inputs, dtype=np.float32)
+    baseline_score = float(scores(baseline)[0])
 
     channel_count = activations.shape[-1]
+    score_differences = np.empty(channel_count, dtype=np.float32)
     for start in range(0, channel_count, batch_size):
         end = min(start + batch_size, channel_count)
-        masked = np.empty((end - start, height, width, 3), dtype=np.float32)
-        resized_maps = np.zeros((end - start, height, width), dtype=np.float32)
+        masked = np.ones(
+            (end - start, height, width, image.shape[-1]), dtype=np.float32
+        )
         for offset, channel in enumerate(range(start, end)):
             activation = activations[:, :, channel]
             low = float(activation.min())
             high = float(activation.max())
             if high - low <= 1e-8:
-                masked[offset] = white[0]
                 continue
             normalized = (activation - low) / (high - low)
             resized = tf.image.resize(
@@ -257,14 +268,21 @@ def scorecam_white_baseline(
                 [height, width],
                 method="bilinear",
             ).numpy()[0, :, :, 0]
-            resized_maps[offset] = resized
             mask = resized[:, :, None]
-            masked[offset] = mask * image + (1.0 - mask)
+            masked[offset] = baseline[0] + mask * (image - baseline[0])
 
-        weights = np.maximum(scores(masked) - baseline_score, 0.0)
-        cam += np.einsum("k,khw->hw", weights, resized_maps)
+        score_differences[start:end] = scores(masked) - baseline_score
 
-    cam = np.maximum(cam, 0.0)
+    # Algorithm 1 normalizes channel contributions jointly.  Subtracting the
+    # maximum is the standard numerically stable form of softmax.
+    shifted_scores = score_differences - float(score_differences.max())
+    exponentials = np.exp(shifted_scores)
+    weights = exponentials / exponentials.sum()
+
+    cam = np.maximum(np.einsum("k,hwk->hw", weights, activations), 0.0)
+    cam = tf.image.resize(
+        cam[None, :, :, None], [height, width], method="bilinear"
+    ).numpy()[0, :, :, 0]
     maximum = float(cam.max())
     if maximum <= 1e-8:
         raise ValueError("ScoreCAM produced a constant-zero heatmap")
@@ -295,7 +313,7 @@ def generate_cam_heatmap(
         raise ValueError(f"unsupported task_type: {task_type!r}")
 
     if method == "scorecam":
-        return scorecam_white_baseline(
+        return scorecam(
             models.cam_model,
             models.backbone,
             batch.numpy(),

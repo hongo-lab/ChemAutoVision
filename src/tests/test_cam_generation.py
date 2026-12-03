@@ -8,7 +8,7 @@ from model_explanation.cam_generation import (
     validate_heatmap,
     generate_cam_heatmap,
     prepare_cam_models,
-    scorecam_white_baseline,
+    scorecam,
 )
 
 
@@ -68,26 +68,43 @@ def test_gradient_cam_methods_run_for_an_ordinary_keras_cnn(method):
     assert 0.0 <= heatmap.min() < heatmap.max() <= 1.0
 
 
-def test_scorecam_white_baseline_returns_nonconstant_map():
-    class DarknessModel:
+def test_scorecam_uses_white_baseline_with_original_weighting_and_aggregation():
+    class MeanModel:
         def __call__(self, inputs, training=False):
-            values = 1.0 - np.asarray(inputs).mean(axis=(1, 2, 3))
+            values = np.asarray(inputs).mean(axis=(1, 2, 3))
             return values[:, None].astype(np.float32)
 
     class FixedBackbone:
         def __call__(self, inputs, training=False):
-            activation = np.array([[[1.0], [0.0]], [[1.0], [0.0]]], dtype=np.float32)
+            activation = np.array(
+                [
+                    [[1.0, 0.0], [0.0, 2.0]],
+                    [[1.0, 0.0], [0.0, 2.0]],
+                ],
+                dtype=np.float32,
+            )
             return np.repeat(activation[None], len(inputs), axis=0)
 
-    image = np.ones((1, 4, 4, 3), dtype=np.float32)
-    image[:, :, :2, :] = 0.0
-    heatmap = scorecam_white_baseline(
-        DarknessModel(),
+    image = np.ones((1, 2, 2, 3), dtype=np.float32)
+    image[:, :, 1, :] = 0.5
+    heatmap = scorecam(
+        MeanModel(),
         FixedBackbone(),
         image,
         target_class=1,
         task_type="classification",
         batch_size=1,
     )
-    assert heatmap.shape == (4, 4)
-    assert heatmap[:, :2].mean() > heatmap[:, 2:].mean()
+
+    score_differences = np.array([0.0, -0.25], dtype=np.float32)
+    weights = np.exp(score_differences) / np.exp(score_differences).sum()
+    expected = np.array(
+        [
+            [weights[0], 2.0 * weights[1]],
+            [weights[0], 2.0 * weights[1]],
+        ],
+        dtype=np.float32,
+    )
+    expected = (expected - expected.min()) / (expected.max() - expected.min() + 1e-8)
+
+    np.testing.assert_allclose(heatmap, expected, rtol=1e-6, atol=1e-6)
