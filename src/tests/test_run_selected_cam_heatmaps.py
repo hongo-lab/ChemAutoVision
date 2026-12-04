@@ -1,0 +1,58 @@
+from types import SimpleNamespace
+
+import pandas as pd
+
+from run_selected_cam_heatmaps import build_jobs, command_for_job, jobs_for_shard
+
+
+def tested_models():
+    return pd.DataFrame(
+        [
+            {
+                "evaluation_key": f"key-{seed}",
+                "status": "FINISHED",
+                "family": "chem_autovision",
+                "task_type": "classification",
+                "dataset": "BBBP",
+                "target": "BBBP",
+                "split_type": "random",
+                "split_seed": None,
+                "training_seed": seed,
+                "batch_size": 8,
+                "model_path": f"/models/{seed}.h5",
+                "source_run_id": f"run-{seed}",
+                "label_scheme": None,
+                "test_roc_auc": 0.8,
+                "test_rmse": None,
+            }
+            for seed in (10, 42, 99)
+        ]
+    )
+
+
+def test_jobs_are_partitioned_without_overlap():
+    jobs = build_jobs(tested_models(), ("gradcam", "scorecam", "layercam"))
+    shards = [jobs_for_shard(jobs, index, 4) for index in range(4)]
+
+    assert len(jobs) == 9
+    assert sum(map(len, shards)) == len(jobs)
+    assert {job for shard in shards for job in shard} == set(jobs)
+
+
+def test_command_uses_test_subset_and_visible_gpu():
+    job = build_jobs(tested_models().iloc[:1], ("scorecam",))[0]
+    args = SimpleNamespace(
+        subset="test",
+        target_class="positive",
+        gpu="0",
+        scorecam_batch_size=16,
+        tracking_uri="../mlruns",
+        overwrite=False,
+        no_mlflow=False,
+    )
+
+    command = command_for_job(job, args)
+
+    assert command[command.index("--subset") + 1] == "test"
+    assert command[command.index("--gpu") + 1] == "0"
+    assert command[command.index("--scorecam_batch_size") + 1] == "16"
