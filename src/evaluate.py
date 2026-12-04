@@ -85,6 +85,7 @@ REGRESSION_METRIC_NAMES = ("rmse", "mse", "mae", "r2")
 RESULT_COLUMNS = (
     "evaluation_key",
     "run_id",
+    "source_run_id",
     "evaluation_run_id",
     "status",
     "error",
@@ -121,6 +122,7 @@ RESULT_COLUMNS = (
 TEST_RESULT_COLUMNS = (
     "evaluation_key",
     "run_id",
+    "source_run_id",
     "status",
     "error",
     "family",
@@ -317,6 +319,11 @@ def _candidate_from_mlflow_run(
         return None
     params = dict(run.data.params)
     tags = dict(run.data.tags)
+    if _clean(tags.get("source_run_id")) or _clean(tags.get("evaluation_kind")):
+        # Saved-model validation runs are terminal evaluation records, not
+        # training candidates.  Reusing them here would recursively create
+        # validation-of-validation runs.
+        return None
     model_name = _clean(tags.get("model_name"))
     if model_name == "autokeras":
         family = "chem_autovision"
@@ -1247,6 +1254,7 @@ def run_validation(
             "training_seed": candidate.training_seed,
             "batch_size": candidate.batch_size,
             "run_id": candidate.run_id,
+            "source_run_id": candidate.run_id,
             "evaluation_run_id": "",
             "model_path": str(candidate.model_path),
         }
@@ -1273,6 +1281,7 @@ def run_validation(
                 base.update(
                     {
                         "status": "FINISHED",
+                        "run_id": str(existing_run.info.run_id),
                         "evaluation_run_id": str(existing_run.info.run_id),
                         "dataset_path": _clean(existing_tags.get("val_dataset_path")),
                         "dataset_sha256": _clean(
@@ -1375,6 +1384,7 @@ def run_validation(
             base.update(
                 {
                     "status": "FINISHED",
+                    "run_id": evaluation_run_id,
                     "evaluation_run_id": evaluation_run_id,
                     "dataset_path": str(dataset_path),
                     "dataset_sha256": fingerprint,
@@ -1467,7 +1477,9 @@ def _candidate_from_result_row(row: Mapping[str, str]) -> Candidate:
         training_seed=int(row["training_seed"]),
         batch_size=int(row["batch_size"]),
         run_id=row.get("run_id", ""),
-        model_path=Path(row["model_path"]),
+        model_path=resolve_candidate_model_path(
+            {"model_path_from_csv": row["model_path"]}, REPO_ROOT
+        ),
         dataset=row.get("dataset", ""),
         label_scheme=row.get("label_scheme") or None,
     )
@@ -1838,6 +1850,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.gpu is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
+
+    # Selection and test evaluation operate on canonical validation records in
+    # the result CSVs.  They must not depend on old training runs, which may
+    # have been archived after their validation run and model were preserved.
+    if args.command == "select":
+        run_selection(args)
+        return 0
+    if args.command == "test":
+        run_test(args)
+        return 0
+
     candidates = discover_candidates(args)
     if not candidates:
         raise ValueError("no candidates matched the requested filters")
