@@ -5,6 +5,8 @@ import pytest
 
 from migrate_validation_runs import (
     build_manifest,
+    main,
+    repair_run_uuid_compatibility,
     selected_row_from_run,
     validation_row_from_run,
     validate_matrix,
@@ -70,3 +72,39 @@ def test_validation_matrix_rejects_missing_conditions():
 
     with pytest.raises(ValueError, match="invalid validation matrix"):
         validate_matrix([row], ["BBBP"])
+
+
+def test_repair_run_uuid_compatibility(tmp_path: Path):
+    run_id = "a" * 32
+    meta_path = tmp_path / "123" / run_id / "meta.yaml"
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_text(f"run_id: {run_id}\nstatus: 3\n", encoding="utf-8")
+
+    assert repair_run_uuid_compatibility(tmp_path, "123") == 1
+    assert f"run_uuid: {run_id}" in meta_path.read_text(encoding="utf-8")
+    assert repair_run_uuid_compatibility(tmp_path, "123") == 0
+
+
+def test_repair_run_uuid_cli_only_repairs_metadata(tmp_path: Path):
+    run_id = "b" * 32
+    meta_path = tmp_path / "123" / run_id / "meta.yaml"
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_text(f"run_id: {run_id}\n", encoding="utf-8")
+    results_dir = tmp_path / "results"
+
+    assert (
+        main(
+            [
+                "--tracking-uri",
+                str(tmp_path),
+                "--validation-experiment-id",
+                "123",
+                "--results-dir",
+                str(results_dir),
+                "--repair-run-uuid",
+            ]
+        )
+        == 0
+    )
+    assert f"run_uuid: {run_id}" in meta_path.read_text(encoding="utf-8")
+    assert not results_dir.exists()

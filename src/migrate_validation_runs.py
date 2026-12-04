@@ -14,10 +14,12 @@ import csv
 import hashlib
 import json
 import os
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import unquote, urlparse
 
 from evaluate import (
     RESULT_COLUMNS,
@@ -34,6 +36,57 @@ DEFAULT_TASKS = ("BBBP", "hERG")
 EXPECTED_BATCHES = (8, 16, 32, 64)
 EXPECTED_TRAINING_SEEDS = (10, 42, 99)
 EXPECTED_SPLITS = ("random", "balanced_scaffold")
+
+
+def _file_store_root(tracking_uri: str | os.PathLike[str]) -> Path | None:
+    """Return the local MLflow file-store root, if the URI is file based."""
+
+    text = os.fspath(tracking_uri)
+    if os.name == "nt" and re.match(r"^[A-Za-z]:[\\/]", text):
+        return Path(text).resolve()
+    parsed = urlparse(text)
+    if parsed.scheme not in ("", "file"):
+        return None
+    if parsed.scheme == "file":
+        path_text = unquote(parsed.path)
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", path_text):
+            path_text = path_text[1:]
+        return Path(path_text).resolve()
+    return Path(text).resolve()
+
+
+def repair_run_uuid_compatibility(
+    tracking_uri: str | os.PathLike[str], experiment_id: str
+) -> int:
+    """Restore the legacy ``run_uuid`` alias required by older MLflow clients.
+
+    Some MLflow version combinations rewrite ``meta.yaml`` with ``run_id`` but
+    without its deprecated ``run_uuid`` alias. Older readers then fail before
+    they can list any run in that experiment. The two values identify the same
+    run, so restoring the alias is lossless.
+    """
+
+    root = _file_store_root(tracking_uri)
+    if root is None:
+        return 0
+    experiment_dir = root / str(experiment_id)
+    if not experiment_dir.is_dir():
+        return 0
+    repaired = 0
+    for meta_path in sorted(experiment_dir.glob("*/meta.yaml")):
+        text = meta_path.read_text(encoding="utf-8")
+        if re.search(r"(?m)^run_uuid\s*:", text):
+            continue
+        match = re.search(r"(?m)^run_id\s*:\s*['\"]?([^'\"\s]+)", text)
+        run_id = match.group(1) if match else meta_path.parent.name
+        suffix = "" if text.endswith("\n") else "\n"
+        temporary = meta_path.with_name("meta.yaml.tmp")
+        temporary.write_text(
+            f"{text}{suffix}run_uuid: {run_id}\n", encoding="utf-8"
+        )
+        os.replace(temporary, meta_path)
+        repaired += 1
+    return repaired
 
 
 def _metric_value(run: Any, name: str) -> object:
@@ -324,6 +377,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--expected-selected", type=int, default=12)
     parser.add_argument("--manifest-path", type=Path)
     parser.add_argument("--compare-manifest", type=Path)
+    parser.add_argument(
+        "--repair-run-uuid",
+        action="store_true",
+        help=(
+            "restore only the legacy run_uuid alias in local MLflow metadata "
+            "and exit without changing CSVs, tags, metrics, or artifacts"
+        ),
+    )
     parser.add_argument("--apply", action="store_true")
     return parser.parse_args(argv)
 
@@ -338,8 +399,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         else results_dir / "validation_run_manifest.json"
     )
 
+    if args.repair_run_uuid:
+        repaired = repair_run_uuid_compatibility(
+            args.tracking_uri, args.validation_experiment_id
+        )
+        print(f"restored run_uuid compatibility for {repaired} runs")
+        print("no CSVs, MLflow tags, metrics, or artifacts were changed")
+        return 0
+
     import mlflow
     from mlflow.tracking import MlflowClient
+
+    # Repair the local file store before MLflow tries to enumerate its runs.
+    # This is only a mutation in explicit --apply mode; dry-run remains read-only.
+    if args.apply:
+        repaired = repair_run_uuid_compatibility(
+            args.tracking_uri, args.validation_experiment_id
+        )
+        if repaired:
+            print(f"restored run_uuid compatibility for {repaired} runs")
 
     mlflow.set_tracking_uri(args.tracking_uri)
     client = MlflowClient()
@@ -398,6 +476,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_csv(path, columns, output_rows)
             print(f"wrote {len(output_rows)} rows: {path}")
         normalize_mlflow_metadata(client, rows)
+        repaired = repair_run_uuid_compatibility(
+            args.tracking_uri, args.validation_experiment_id
+        )
+        if repaired:
+            print(f"restored run_uuid compatibility for {repaired} runs")
         print(f"normalized MLflow metadata for {len(rows)} runs")
     else:
         print("dry-run: no CSV or MLflow metadata was changed")
