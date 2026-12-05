@@ -3,8 +3,11 @@ import pytest
 import tensorflow as tf
 
 from model_explanation.cam_generation import (
+    CamModelConfigurationError,
+    NoAttributionSignalError,
     binary_target_score,
     resolve_target_class,
+    validate_cam_model_connection,
     validate_heatmap,
     generate_cam_heatmap,
     prepare_cam_models,
@@ -26,7 +29,7 @@ def test_resolve_target_class_does_not_use_label_for_fixed_target():
 
 
 def test_validate_heatmap_rejects_constant_nan_and_wrong_shape():
-    with pytest.raises(ValueError, match="constant"):
+    with pytest.raises(NoAttributionSignalError, match="constant"):
         validate_heatmap(np.zeros((4, 4), dtype=np.float32))
     invalid = np.arange(16, dtype=np.float32).reshape(4, 4)
     invalid[0, 0] = np.nan
@@ -37,6 +40,15 @@ def test_validate_heatmap_rejects_constant_nan_and_wrong_shape():
             np.arange(16, dtype=np.float32).reshape(4, 4) / 15.0,
             expected_shape=(8, 8),
         )
+
+
+def test_prepare_cam_models_rejects_model_without_spatial_features():
+    inputs = tf.keras.Input(shape=(4,))
+    outputs = tf.keras.layers.Dense(1, activation="sigmoid")(inputs)
+    model = tf.keras.Model(inputs, outputs)
+
+    with pytest.raises(CamModelConfigurationError, match="spatial feature"):
+        prepare_cam_models(model, "keras", input_shape=(4,))
 
 
 @pytest.mark.parametrize("method", ["gradcam", "layercam"])
@@ -57,6 +69,7 @@ def test_gradient_cam_methods_run_for_an_ordinary_keras_cnn(method):
     models = prepare_cam_models(model, "keras", input_shape=(8, 8, 3))
     assert models.backbone is not None
     image = np.random.default_rng(1).random((1, 8, 8, 3), dtype=np.float32)
+    validate_cam_model_connection(models, image)
     heatmap = generate_cam_heatmap(
         models,
         image,

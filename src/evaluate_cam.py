@@ -20,6 +20,7 @@ from model_explanation.cam_generation import (
 from model_explanation.cam_io import (
     heatmap_path,
     load_image_uint8,
+    no_signal_path,
     resolve_image_path,
 )
 from model_explanation.cam_tracking import log_cam_run
@@ -84,6 +85,8 @@ def run_faithfulness(args: argparse.Namespace) -> None:
             "task_type",
         ],
     )
+    if args.steps < 1:
+        raise ValueError("--steps must be at least 1")
     dataset_name = dataset_name_for_task(args.task_name)
     target_column = target_column_for_task(args.task_name)
     csv_path = make_split_csv_paths(
@@ -106,11 +109,24 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         heatmap_path(path, args.source_run_id, args.cam_method, heatmap_target)
         for path in image_paths
     ]
-    missing_heatmaps = [str(path) for path in heatmap_paths if not path.is_file()]
-    if missing_heatmaps:
+    ambiguous = [
+        str(path)
+        for path in heatmap_paths
+        if path.is_file() and no_signal_path(path).is_file()
+    ]
+    if ambiguous:
+        raise RuntimeError(
+            "both heatmap and no-signal marker exist: " + ", ".join(ambiguous[:20])
+        )
+    unclassified_missing = [
+        str(path)
+        for path in heatmap_paths
+        if not path.is_file() and not no_signal_path(path).is_file()
+    ]
+    if unclassified_missing:
         raise FileNotFoundError(
-            "faithfulness requires complete heatmaps; missing: "
-            + ", ".join(missing_heatmaps[:20])
+            "faithfulness found CAMs that are neither generated nor marked no-signal: "
+            + ", ".join(unclassified_missing[:20])
         )
 
     model = load_image_model(args.model_path, args.model_family)
@@ -118,15 +134,37 @@ def run_faithfulness(args: argparse.Namespace) -> None:
     records: list[dict[str, object]] = []
     deletion_scores: list[np.ndarray] = []
     insertion_scores: list[np.ndarray] = []
-    ratios = None
+    ratios = np.linspace(0.0, 1.0, args.steps + 1)
     for row_number, ((_, row), image_path, cam_path) in enumerate(
         zip(frame.iterrows(), image_paths, heatmap_paths)
     ):
+        signal_path = no_signal_path(cam_path)
+        if signal_path.is_file():
+            payload = json.loads(signal_path.read_text(encoding="utf-8"))
+            records.append(
+                {
+                    "row_number": row_number,
+                    "image_key": image_path.stem,
+                    "status": "no_signal",
+                    "curve_index": None,
+                    "target_class": payload.get("resolved_target_class"),
+                    "positive_probability": payload.get("positive_probability"),
+                    "ground_truth": payload.get("ground_truth"),
+                    "reason_code": payload.get("reason_code"),
+                    "reason": payload.get("reason"),
+                    "heatmap_minimum": payload.get("heatmap_minimum"),
+                    "heatmap_maximum": payload.get("heatmap_maximum"),
+                    "deletion_auc": None,
+                    "insertion_auc": None,
+                }
+            )
+            continue
         image = load_image_uint8(image_path)
         heatmap = validate_heatmap(
             np.load(cam_path, allow_pickle=False), expected_shape=image.shape[:2]
         )
         target_class = None
+        probability = None
         if args.task_type == "classification":
             probability = float(
                 np.asarray(
@@ -148,7 +186,15 @@ def run_faithfulness(args: argparse.Namespace) -> None:
             {
                 "row_number": row_number,
                 "image_key": image_path.stem,
+                "status": "evaluated",
+                "curve_index": len(deletion_scores),
                 "target_class": target_class,
+                "positive_probability": probability,
+                "ground_truth": row[target_column],
+                "reason_code": None,
+                "reason": None,
+                "heatmap_minimum": float(heatmap.min()),
+                "heatmap_maximum": float(heatmap.max()),
                 "deletion_auc": result["deletion_auc"],
                 "insertion_auc": result["insertion_auc"],
             }
@@ -157,19 +203,50 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         insertion_scores.append(result["insertion_scores"])
         ratios = result["deletion_ks"]
 
-    output = args.output_dir / "faithfulness" / args.source_run_id / args.cam_method
+    output = (
+        args.output_dir
+        / "faithfulness"
+        / args.source_run_id
+        / args.cam_method
+        / heatmap_target
+    )
     output.mkdir(parents=True, exist_ok=True)
     results = pd.DataFrame(records)
     results.to_csv(output / f"{args.subset}_results.csv", index=False)
     np.save(output / f"{args.subset}_ratios.npy", ratios, allow_pickle=False)
+    curve_shape = (0, len(ratios))
     np.save(
         output / f"{args.subset}_deletion_scores.npy",
-        np.stack(deletion_scores),
+        np.stack(deletion_scores)
+        if deletion_scores
+        else np.empty(curve_shape, dtype=np.float32),
         allow_pickle=False,
     )
+    np.save(
+        output / f"{args.subset}_insertion_scores.npy",
+        np.stack(insertion_scores)
+        if insertion_scores
+        else np.empty(curve_shape, dtype=np.float32),
+        allow_pickle=False,
+    )
+    evaluated = results[results["status"] == "evaluated"]
+    n_no_signal = int((results["status"] == "no_signal").sum())
+    valid_rate = len(evaluated) / len(results) if len(results) else float("nan")
     if not args.no_mlflow:
+        metrics: dict[str, float | int] = {
+            "n_molecules": len(results),
+            "n_evaluated": len(evaluated),
+            "n_no_signal": n_no_signal,
+            "valid_cam_rate": valid_rate,
+        }
+        if not evaluated.empty:
+            metrics.update(
+                {
+                    "mean_deletion_auc": float(evaluated.deletion_auc.mean()),
+                    "mean_insertion_auc": float(evaluated.insertion_auc.mean()),
+                }
+            )
         run_id = log_cam_run(
-            experiment_name="cam_evaluation",
             run_name=f"faithfulness_{args.cam_method}_{args.task_name}_{args.subset}",
             params={
                 "source_run_id": args.source_run_id,
@@ -184,25 +261,24 @@ def run_faithfulness(args: argparse.Namespace) -> None:
                 "target_class": heatmap_target,
                 "steps": args.steps,
             },
-            metrics={
-                "mean_deletion_auc": float(results.deletion_auc.mean()),
-                "mean_insertion_auc": float(results.insertion_auc.mean()),
-                "n_molecules": len(results),
-            },
+            metrics=metrics,
             tags={"run_type": "cam_faithfulness"},
             artifacts=output.glob(f"{args.subset}_*"),
             tracking_uri=args.tracking_uri,
         )
         print(f"CAM evaluation MLflow run: {run_id}")
-    np.save(
-        output / f"{args.subset}_insertion_scores.npy",
-        np.stack(insertion_scores),
-        allow_pickle=False,
-    )
-    print(
-        f"mean deletion AUC={results.deletion_auc.mean():.6f}, "
-        f"mean insertion AUC={results.insertion_auc.mean():.6f}"
-    )
+    if evaluated.empty:
+        print(
+            f"faithfulness complete: evaluated=0, no_signal={n_no_signal}, "
+            "no AUC values available"
+        )
+    else:
+        print(
+            f"faithfulness complete: evaluated={len(evaluated)}, "
+            f"no_signal={n_no_signal}, valid_rate={valid_rate:.6f}, "
+            f"mean deletion AUC={evaluated.deletion_auc.mean():.6f}, "
+            f"mean insertion AUC={evaluated.insertion_auc.mean():.6f}"
+        )
 
 
 def run_iou(args: argparse.Namespace) -> None:
@@ -247,7 +323,6 @@ def run_iou(args: argparse.Namespace) -> None:
             k = f"{float(row['k']):g}".replace(".", "p")
             metrics[f"mean_iou_{pair}_k{k}"] = float(row["mean_iou"])
         run_id = log_cam_run(
-            experiment_name="cam_evaluation",
             run_name="iou_" + "_".join(labels),
             params={
                 "heatmap_dirs": "|".join(str(path) for path in directories),

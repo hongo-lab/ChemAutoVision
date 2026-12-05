@@ -15,6 +15,7 @@ import pandas as pd
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RESULTS_CSV = REPO_ROOT / "results" / "evaluation" / "test_metrics.csv"
 CAM_METHODS = ("gradcam", "scorecam", "layercam")
+TARGET_CLASSES = ("positive", "negative", "predicted", "ground_truth")
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class CamJob:
     training_seed: int
     batch_size: int
     method: str
+    target_class: str
 
 
 def _text(value: object) -> str:
@@ -73,7 +75,11 @@ def select_tested_rows(frame: pd.DataFrame) -> pd.DataFrame:
     return tested
 
 
-def build_jobs(frame: pd.DataFrame, methods: Sequence[str]) -> list[CamJob]:
+def build_jobs(
+    frame: pd.DataFrame,
+    methods: Sequence[str],
+    target_classes: Sequence[str] = ("positive",),
+) -> list[CamJob]:
     jobs: list[CamJob] = []
     for _, row in select_tested_rows(frame).iterrows():
         task_name = _text(row["dataset"]) or _text(row["target"])
@@ -84,21 +90,27 @@ def build_jobs(frame: pd.DataFrame, methods: Sequence[str]) -> list[CamJob]:
             int(float(row["split_seed"])) if pd.notna(row["split_seed"]) else None
         )
         label_scheme = _text(row.get("label_scheme")) or None
+        task_type = _text(row["task_type"])
+        row_target_classes = (
+            target_classes if task_type == "classification" else ("positive",)
+        )
         for method in methods:
-            jobs.append(
-                CamJob(
-                    task_name=task_name,
-                    model_path=_text(row["model_path"]),
-                    source_run_id=source_run_id,
-                    task_type=_text(row["task_type"]),
-                    split_type=_text(row["split_type"]),
-                    split_seed=split_seed,
-                    label_scheme=label_scheme,
-                    training_seed=int(row["training_seed"]),
-                    batch_size=int(row["batch_size"]),
-                    method=method,
+            for target_class in row_target_classes:
+                jobs.append(
+                    CamJob(
+                        task_name=task_name,
+                        model_path=_text(row["model_path"]),
+                        source_run_id=source_run_id,
+                        task_type=task_type,
+                        split_type=_text(row["split_type"]),
+                        split_seed=split_seed,
+                        label_scheme=label_scheme,
+                        training_seed=int(row["training_seed"]),
+                        batch_size=int(row["batch_size"]),
+                        method=method,
+                        target_class=target_class,
+                    )
                 )
-            )
     return sorted(
         jobs,
         key=lambda job: (
@@ -108,6 +120,7 @@ def build_jobs(frame: pd.DataFrame, methods: Sequence[str]) -> list[CamJob]:
             job.training_seed,
             job.batch_size,
             job.method,
+            job.target_class,
             job.source_run_id,
         ),
     )
@@ -144,7 +157,7 @@ def command_for_job(job: CamJob, args: argparse.Namespace) -> list[str]:
         "--cam_method",
         job.method,
         "--target_class",
-        args.target_class,
+        job.target_class,
         "--gpu",
         args.gpu,
         "--scorecam_batch_size",
@@ -172,8 +185,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--subset", choices=("all", "train", "val", "test"), default="test")
     parser.add_argument(
         "--target-class",
-        choices=("positive", "negative", "predicted", "ground_truth"),
-        default="positive",
+        nargs="+",
+        choices=TARGET_CLASSES,
+        default=("positive",),
+        dest="target_classes",
     )
     parser.add_argument("--gpu", default="0")
     parser.add_argument("--scorecam-batch-size", type=int, default=32)
@@ -187,7 +202,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     frame = pd.read_csv(args.results_csv)
-    all_jobs = build_jobs(frame, args.cam_methods)
+    target_classes = tuple(dict.fromkeys(args.target_classes))
+    all_jobs = build_jobs(frame, args.cam_methods, target_classes)
     shard_jobs = jobs_for_shard(all_jobs, args.shard_index, args.num_shards)
     print(
         f"CAM shard {args.shard_index + 1}/{args.num_shards}: "
@@ -197,7 +213,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for index, job in enumerate(shard_jobs, start=1):
         print(
             f"[{index}/{len(shard_jobs)}] {job.task_name} / {job.split_type} / "
-            f"seed={job.training_seed} / batch={job.batch_size} / {job.method}",
+            f"seed={job.training_seed} / batch={job.batch_size} / {job.method} / "
+            f"target={job.target_class}",
             flush=True,
         )
         command = command_for_job(job, args)

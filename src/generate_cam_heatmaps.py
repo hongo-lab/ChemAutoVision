@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 
@@ -11,21 +12,32 @@ import pandas as pd
 
 from data.dataset_registry import dataset_name_for_task, target_column_for_task
 from model_explanation.cam_generation import (
+    NoAttributionSignalError,
     generate_cam_heatmap,
     load_image_model,
     prepare_cam_models,
     resolve_target_class,
+    validate_cam_model_connection,
     validate_heatmap,
 )
 from model_explanation.cam_io import (
+    atomic_save_json,
     atomic_save_npy,
     heatmap_path,
+    no_signal_path,
     preprocess_image,
     resolve_image_path,
 )
 from model_explanation.cam_tracking import log_cam_run
 from settings import IMG_SIZE
 from utils.split import make_split_csv_paths
+
+
+def _write_manifest(path: Path, records: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp")
+    pd.DataFrame(records).to_csv(temporary, index=False)
+    os.replace(temporary, path)
 
 
 def parse_args() -> argparse.Namespace:
@@ -103,9 +115,17 @@ def main() -> None:
 
     model = load_image_model(args.model_path, args.model_family)
     models = prepare_cam_models(model, args.model_family, input_shape=tuple(IMG_SIZE))
-    generated = skipped = 0
+    first_image_path = next(
+        (paths[0] for paths in image_paths.values() if paths), None
+    )
+    if first_image_path is None:
+        raise ValueError("selected split contains no images")
+    validate_cam_model_connection(models, preprocess_image(first_image_path))
+
+    generated = skipped = no_signal = skipped_no_signal = 0
     heatmap_values: list[float] = []
     output_directories: set[str] = set()
+    manifests: dict[Path, list[dict[str, object]]] = {}
     heatmap_target = "output" if args.task_type == "regression" else args.target_class
     for subset in subsets:
         frame = frames[subset]
@@ -115,16 +135,47 @@ def main() -> None:
             output_path = heatmap_path(
                 image_path, args.source_run_id, args.cam_method, heatmap_target
             )
+            signal_path = no_signal_path(output_path)
+            manifest_path = output_path.parent / f"{subset}_generation_manifest.csv"
+            manifest_records = manifests.setdefault(manifest_path, [])
             output_directories.add(str(output_path.parent))
+            if output_path.is_file() and signal_path.is_file() and not args.overwrite:
+                raise RuntimeError(
+                    f"ambiguous CAM state: both heatmap and no-signal marker exist: "
+                    f"{output_path}"
+                )
             if output_path.is_file() and not args.overwrite:
                 validate_heatmap(
                     np.load(output_path, allow_pickle=False),
                     expected_shape=(IMG_SIZE[0], IMG_SIZE[1]),
                 )
                 skipped += 1
+                manifest_records.append(
+                    {
+                        "row_number": row_number,
+                        "image_key": image_path.stem,
+                        "image_path": str(image_path),
+                        "status": "existing_valid",
+                        "target_policy": heatmap_target,
+                        "resolved_target_class": None,
+                        "positive_probability": None,
+                        "reason": None,
+                    }
+                )
+                continue
+            if signal_path.is_file() and not args.overwrite:
+                skipped_no_signal += 1
+                existing_payload = json.loads(
+                    signal_path.read_text(encoding="utf-8")
+                )
+                if existing_payload.get("status") != "no_signal":
+                    raise ValueError(f"invalid no-signal marker: {signal_path}")
+                existing_payload["status"] = "existing_no_signal"
+                manifest_records.append(existing_payload)
                 continue
             inputs = preprocess_image(image_path)
             target_class = None
+            positive_probability = None
             if args.task_type == "classification":
                 positive_probability = float(
                     np.asarray(models.prediction_model(inputs, training=False)).reshape(
@@ -136,28 +187,83 @@ def main() -> None:
                     positive_probability,
                     row[target_column],
                 )
-            heatmap = generate_cam_heatmap(
-                models,
-                inputs,
-                method=args.cam_method,
-                task_type=args.task_type,
-                target_class=target_class,
-                scorecam_batch_size=args.scorecam_batch_size,
-            )
+            try:
+                heatmap = generate_cam_heatmap(
+                    models,
+                    inputs,
+                    method=args.cam_method,
+                    task_type=args.task_type,
+                    target_class=target_class,
+                    scorecam_batch_size=args.scorecam_batch_size,
+                )
+            except NoAttributionSignalError as exc:
+                no_signal += 1
+                output_path.unlink(missing_ok=True)
+                ground_truth = row[target_column]
+                payload = {
+                    "status": "no_signal",
+                    "reason": str(exc),
+                    "reason_code": exc.reason_code,
+                    "subset": subset,
+                    "row_number": row_number,
+                    "image_key": image_path.stem,
+                    "image_path": str(image_path),
+                    "smiles": str(row["smiles"]),
+                    "target_policy": heatmap_target,
+                    "resolved_target_class": target_class,
+                    "positive_probability": positive_probability,
+                    "heatmap_minimum": exc.minimum,
+                    "heatmap_maximum": exc.maximum,
+                    "ground_truth": (
+                        None if pd.isna(ground_truth) else float(ground_truth)
+                    ),
+                    "cam_method": args.cam_method,
+                    "source_run_id": args.source_run_id,
+                }
+                atomic_save_json(signal_path, payload)
+                manifest_records.append(payload)
+                print(
+                    f"WARNING: no attribution signal: subset={subset}, "
+                    f"row={row_number}, image={image_path.name}, "
+                    f"target={heatmap_target}, resolved_class={target_class}, "
+                    f"positive_probability={positive_probability}: {exc}",
+                    flush=True,
+                )
+                continue
             atomic_save_npy(output_path, heatmap)
+            signal_path.unlink(missing_ok=True)
             generated += 1
             heatmap_values.append(float(heatmap.mean()))
+            manifest_records.append(
+                {
+                    "row_number": row_number,
+                    "image_key": image_path.stem,
+                    "image_path": str(image_path),
+                    "status": "generated",
+                    "target_policy": heatmap_target,
+                    "resolved_target_class": target_class,
+                    "positive_probability": positive_probability,
+                    "reason": None,
+                }
+            )
             if (row_number + 1) % 100 == 0:
                 print(f"{subset}: processed {row_number + 1}/{len(frame)}")
 
+    for manifest_path, records in manifests.items():
+        _write_manifest(manifest_path, records)
+
     mean_heatmap = float(np.mean(heatmap_values)) if heatmap_values else None
+    total = generated + skipped + no_signal + skipped_no_signal
+    valid = generated + skipped
+    valid_rate = valid / total if total else float("nan")
     print(
         f"CAM generation complete: generated={generated}, skipped={skipped}, "
+        f"no_signal={no_signal}, skipped_no_signal={skipped_no_signal}, "
+        f"valid_rate={valid_rate:.6f}, "
         f"mean_heatmap={mean_heatmap if mean_heatmap is not None else float('nan'):.6f}"
     )
     if not args.no_mlflow:
         run_id = log_cam_run(
-            experiment_name="cam_generation",
             run_name=f"{args.cam_method}_{args.task_name}_{heatmap_target}",
             params={
                 "source_run_id": args.source_run_id,
@@ -175,6 +281,9 @@ def main() -> None:
             metrics={
                 "n_generated": generated,
                 "n_skipped": skipped,
+                "n_no_signal": no_signal,
+                "n_skipped_no_signal": skipped_no_signal,
+                "valid_cam_rate": valid_rate,
                 **(
                     {"mean_heatmap_value": mean_heatmap}
                     if mean_heatmap is not None
@@ -186,6 +295,7 @@ def main() -> None:
                 "model_family": args.model_family,
                 "heatmap_dirs": "|".join(sorted(output_directories)),
             },
+            artifacts=manifests.keys(),
             tracking_uri=args.tracking_uri,
         )
         print(f"CAM generation MLflow run: {run_id}")

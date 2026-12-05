@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+from typing import Mapping
 
 import numpy as np
 import tensorflow as tf
@@ -62,9 +64,23 @@ def heatmap_path(
     )
 
 
+def no_signal_path(path: Path) -> Path:
+    """Return the sidecar path that distinguishes no-signal from missing CAMs."""
+    return path.with_suffix(".no_signal.json")
+
+
 def atomic_save_npy(path: Path, array: np.ndarray) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.tmp")
     with temporary.open("wb") as stream:
         np.save(stream, array, allow_pickle=False)
+    os.replace(temporary, path)
+
+
+def atomic_save_json(path: Path, payload: Mapping[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     os.replace(temporary, path)

@@ -39,11 +39,33 @@ def test_jobs_are_partitioned_without_overlap():
     assert {job for shard in shards for job in shard} == set(jobs)
 
 
+def test_classification_jobs_expand_target_classes_before_sharding():
+    jobs = build_jobs(
+        tested_models(), ("gradcam",), ("positive", "predicted")
+    )
+
+    assert len(jobs) == 6
+    assert {job.target_class for job in jobs} == {"positive", "predicted"}
+
+
+def test_regression_jobs_are_not_duplicated_for_classification_targets():
+    frame = tested_models().iloc[:1].copy()
+    frame.loc[:, "task_type"] = "regression"
+    frame.loc[:, "dataset"] = "FreeSolv"
+    frame.loc[:, "target"] = "FreeSolv"
+    frame.loc[:, "test_roc_auc"] = float("nan")
+    frame.loc[:, "test_rmse"] = 0.5
+
+    jobs = build_jobs(frame, ("gradcam",), ("positive", "predicted"))
+
+    assert len(jobs) == 1
+    assert jobs[0].target_class == "positive"
+
+
 def test_command_uses_test_subset_and_visible_gpu():
     job = build_jobs(tested_models().iloc[:1], ("scorecam",))[0]
     args = SimpleNamespace(
         subset="test",
-        target_class="positive",
         gpu="0",
         scorecam_batch_size=16,
         tracking_uri="../mlruns",
@@ -56,3 +78,4 @@ def test_command_uses_test_subset_and_visible_gpu():
     assert command[command.index("--subset") + 1] == "test"
     assert command[command.index("--gpu") + 1] == "0"
     assert command[command.index("--scorecam_batch_size") + 1] == "16"
+    assert command[command.index("--target_class") + 1] == "positive"

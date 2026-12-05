@@ -7,11 +7,11 @@ from typing import Iterable, Mapping
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+CAM_MLFLOW_EXPERIMENT_ID = "645489900222138469"
 
 
 def log_cam_run(
     *,
-    experiment_name: str,
     run_name: str,
     params: Mapping[str, object],
     metrics: Mapping[str, float | int],
@@ -22,9 +22,13 @@ def log_cam_run(
     import mlflow
 
     mlflow.set_tracking_uri(tracking_uri or f"file:{REPO_ROOT / 'mlruns'}")
-    experiment = mlflow.set_experiment(experiment_name)
+    experiment = mlflow.get_experiment(CAM_MLFLOW_EXPERIMENT_ID)
+    if experiment is None:
+        raise ValueError(
+            "CAM MLflow experiment not found: " + CAM_MLFLOW_EXPERIMENT_ID
+        )
     with mlflow.start_run(
-        experiment_id=experiment.experiment_id, run_name=run_name
+        experiment_id=CAM_MLFLOW_EXPERIMENT_ID, run_name=run_name
     ) as run:
         mlflow.log_params(
             {key: value for key, value in params.items() if value is not None}
