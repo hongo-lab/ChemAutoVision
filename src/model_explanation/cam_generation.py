@@ -20,6 +20,27 @@ CamMethod = Literal["gradcam", "scorecam", "layercam"]
 TargetClass = Literal["positive", "negative", "predicted", "ground_truth"]
 
 
+class NoAttributionSignalError(ValueError):
+    """The CAM is valid numerically but has no spatial ranking signal."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "constant_heatmap",
+        minimum: float | None = None,
+        maximum: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.minimum = minimum
+        self.maximum = maximum
+
+
+class CamModelConfigurationError(RuntimeError):
+    """The selected model/layer cannot support a connected CAM computation."""
+
+
 @dataclass(frozen=True)
 class CamModels:
     """Models needed by the three supported CAM implementations."""
@@ -88,14 +109,67 @@ def prepare_cam_models(
         cam_model, backbone, layercam_model = build_cam_model_autokeras(
             model, input_shape=input_shape
         )
+        if backbone is None:
+            raise CamModelConfigurationError(
+                "AutoKeras CAM adapter could not identify a nested CNN backbone"
+            )
         prediction_model = cam_model
     elif model_family == "keras":
         cam_model, layercam_model = model, model
         backbone = _build_activation_model(model)
+        if backbone is None:
+            raise CamModelConfigurationError(
+                "Keras CAM adapter could not identify a spatial feature layer"
+            )
         prediction_model = model
     else:
         raise ValueError(f"unsupported model_family: {model_family!r}")
     return CamModels(prediction_model, cam_model, backbone, layercam_model)
+
+
+def validate_cam_model_connection(
+    models: CamModels, inputs: np.ndarray | tf.Tensor
+) -> None:
+    """Fail when the selected spatial features are disconnected from the output.
+
+    A connected but numerically zero gradient is allowed: it can be caused by
+    saturation or inactive features and is handled later as a possible no-signal
+    CAM. A ``None`` gradient is structural and must never be silently skipped.
+    """
+    if models.backbone is None:  # Defensive; prepare_cam_models rejects this.
+        raise CamModelConfigurationError("CAM model has no spatial feature backbone")
+    batch = tf.convert_to_tensor(inputs, dtype=tf.float32)
+    try:
+        probe = tf.keras.Model(
+            models.cam_model.inputs,
+            [models.backbone.output, models.cam_model.output],
+        )
+    except (TypeError, ValueError) as exc:
+        raise CamModelConfigurationError(
+            "CAM spatial features are not connected to the model output graph"
+        ) from exc
+
+    with tf.GradientTape() as tape:
+        activations, output = probe(batch, training=False)
+        tape.watch(activations)
+        output = tf.convert_to_tensor(output)
+        if output.shape.rank != 2 or output.shape[-1] != 1:
+            raise CamModelConfigurationError(
+                f"CAM requires one scalar output per image, got {output.shape}"
+            )
+        score = tf.reduce_sum(output[:, 0])
+    gradient = tape.gradient(score, activations)
+    if gradient is None:
+        raise CamModelConfigurationError(
+            "CAM spatial features have no gradient path to the model output"
+        )
+    for name, tensor in (
+        ("spatial activations", activations),
+        ("model output", output),
+        ("feature-to-output gradient", gradient),
+    ):
+        if not bool(tf.reduce_all(tf.math.is_finite(tensor)).numpy()):
+            raise CamModelConfigurationError(f"{name} contains NaN or infinity")
 
 
 def _build_activation_model(model: tf.keras.Model) -> tf.keras.Model | None:
@@ -195,7 +269,11 @@ def validate_heatmap(
             f"heatmap values must be in [0, 1], got min={minimum}, max={maximum}"
         )
     if reject_constant and maximum - minimum <= 1e-8:
-        raise ValueError("heatmap is constant and contains no attribution signal")
+        raise NoAttributionSignalError(
+            "heatmap is constant and contains no attribution signal",
+            minimum=minimum,
+            maximum=maximum,
+        )
     return array
 
 
@@ -285,7 +363,12 @@ def scorecam(
     ).numpy()[0, :, :, 0]
     maximum = float(cam.max())
     if maximum <= 1e-8:
-        raise ValueError("ScoreCAM produced a constant-zero heatmap")
+        raise NoAttributionSignalError(
+            "ScoreCAM produced a constant-zero heatmap",
+            reason_code="constant_zero_heatmap",
+            minimum=float(cam.min()),
+            maximum=maximum,
+        )
     cam = (cam - float(cam.min())) / (maximum - float(cam.min()) + 1e-8)
     return validate_heatmap(cam, (height, width))
 

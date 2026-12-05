@@ -171,10 +171,12 @@ python generate_cam_graph_features.py \
   --target_class positive
 ```
 
-Missing, non-finite, incorrectly shaped, or constant heatmaps are errors.  They
-are never zero-filled.  Descriptor files are written only after all three data
-subsets validate, and each output has the required `*.meta.json` provenance
-sidecar.
+Missing, non-finite, or incorrectly shaped heatmaps are errors. Constant CAMs
+are recorded as `*.no_signal.json` rather than zero-filled, and faithfulness
+evaluation reports and skips those samples. CAM-derived graph descriptors stay
+strict: descriptor files are written only after every requested heatmap in all
+three subsets validates, and each output has the required `*.meta.json`
+provenance sidecar.
 
 The datasets for CYP3A4 inhibition, hERG inhibition, and P-gp substrate prediction were obtained from [Han et al.](https://doi.org/10.1021/acs.jcim.4c02122). In the original study, the files labeled `valid` were used as external validation datasets. Therefore, these external datasets were excluded from the data used for model training and evaluation in this study. For each task, the corresponding `train` and `test` files were concatenated and used as the source dataset.
 
@@ -277,12 +279,43 @@ python3 evaluate.py all --gpu 0 --task_name QM9_homo
 ```
 
 `dry-run` checks that every expected training condition and saved model exists
-in MLflow. `validate` preserves validation metrics already recorded during
-training and calculates only missing `val_*` metrics, adding them to the same
-training run. `select` chooses the best batch size using `val_roc_auc` for
+in MLflow. `validate` recalculates `val_*` metrics in dedicated saved-model
+validation runs. `select` chooses the best batch size using `val_roc_auc` for
 classification or `val_rmse` for regression. Finally, `test` evaluates only
-the selected models and adds `test_*` metrics to those same training runs.
-Missing MLflow runs stop selection and test evaluation with an error.
+the selected models and adds `test_*` metrics to their canonical validation
+runs.
+
+### Canonical validation-run migration
+
+For legacy ChemAutoVision classification results whose original training runs
+were archived, promote the existing saved-model validation runs before running
+`select` or `test`. The migration preserves the old training run as
+`source_run_id`, uses the validation run as `run_id`, rebuilds the evaluation
+CSVs, and writes a deterministic manifest for comparing machines.
+
+Run a non-mutating check first:
+
+```bash
+python3 migrate_validation_runs.py \
+  --tracking-uri ../mlruns \
+  --validation-experiment-id 645489900222138469 \
+  --results-dir ../results/evaluation \
+  --manifest-path ../results/evaluation/validation_run_manifest.json
+```
+
+Apply only after the local and server `manifest_sha256` values match:
+
+```bash
+python3 migrate_validation_runs.py \
+  --tracking-uri ../mlruns \
+  --validation-experiment-id 645489900222138469 \
+  --results-dir ../results/evaluation \
+  --manifest-path ../results/evaluation/validation_run_manifest.json \
+  --apply
+```
+
+Existing CSVs are backed up before replacement. The migration checks the full
+BBBP/hERG validation matrix and exactly 12 selected ChemAutoVision models.
 
 # Confirm metrics of trained model
 ## MLflow Tracking
