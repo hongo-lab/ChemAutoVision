@@ -264,7 +264,6 @@ def main() -> None:
     )
     if not args.no_mlflow:
         run_id = log_cam_run(
-            experiment_name="cam_generation",
             run_name=f"{args.cam_method}_{args.task_name}_{heatmap_target}",
             params={
                 "source_run_id": args.source_run_id,

@@ -247,7 +247,6 @@ def run_faithfulness(args: argparse.Namespace) -> None:
                 }
             )
         run_id = log_cam_run(
-            experiment_name="cam_evaluation",
             run_name=f"faithfulness_{args.cam_method}_{args.task_name}_{args.subset}",
             params={
                 "source_run_id": args.source_run_id,
@@ -324,7 +323,6 @@ def run_iou(args: argparse.Namespace) -> None:
             k = f"{float(row['k']):g}".replace(".", "p")
             metrics[f"mean_iou_{pair}_k{k}"] = float(row["mean_iou"])
         run_id = log_cam_run(
-            experiment_name="cam_evaluation",
             run_name="iou_" + "_".join(labels),
             params={
                 "heatmap_dirs": "|".join(str(path) for path in directories),
