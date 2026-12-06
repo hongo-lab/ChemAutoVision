@@ -295,7 +295,6 @@ def main() -> None:
                 "model_family": args.model_family,
                 "heatmap_dirs": "|".join(sorted(output_directories)),
             },
-            artifacts=manifests.keys(),
             tracking_uri=args.tracking_uri,
         )
         print(f"CAM generation MLflow run: {run_id}")
