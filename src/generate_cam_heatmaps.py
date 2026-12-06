@@ -23,6 +23,7 @@ from model_explanation.cam_generation import (
 from model_explanation.cam_io import (
     atomic_save_json,
     atomic_save_npy,
+    heatmap_directory,
     heatmap_path,
     no_signal_path,
     preprocess_image,
@@ -73,6 +74,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
     )
     parser.add_argument("--data_dir", type=Path, default=Path("../data"))
+    parser.add_argument("--output_dir", type=Path, default=Path("../results/cam"))
     parser.add_argument("--gpu", default="0")
     parser.add_argument("--scorecam_batch_size", type=int, default=32)
     parser.add_argument("--overwrite", action="store_true")
@@ -127,14 +129,21 @@ def main() -> None:
     output_directories: set[str] = set()
     manifests: dict[Path, list[dict[str, object]]] = {}
     heatmap_target = "output" if args.task_type == "regression" else args.target_class
+    output_directory = heatmap_directory(
+        args.output_dir,
+        dataset_name,
+        args.split_type,
+        args.split_seed,
+        args.source_run_id,
+        args.cam_method,
+        heatmap_target,
+    )
     for subset in subsets:
         frame = frames[subset]
         for row_number, ((_, row), image_path) in enumerate(
             zip(frame.iterrows(), image_paths[subset])
         ):
-            output_path = heatmap_path(
-                image_path, args.source_run_id, args.cam_method, heatmap_target
-            )
+            output_path = heatmap_path(image_path, output_directory)
             signal_path = no_signal_path(output_path)
             manifest_path = output_path.parent / f"{subset}_generation_manifest.csv"
             manifest_records = manifests.setdefault(manifest_path, [])

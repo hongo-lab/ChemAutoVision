@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
@@ -68,6 +69,7 @@ def test_command_uses_test_subset_and_visible_gpu():
         subset="test",
         gpu="0",
         scorecam_batch_size=16,
+        output_dir=Path("/results/cam"),
         tracking_uri="../mlruns",
         overwrite=False,
         no_mlflow=False,
@@ -78,4 +80,5 @@ def test_command_uses_test_subset_and_visible_gpu():
     assert command[command.index("--subset") + 1] == "test"
     assert command[command.index("--gpu") + 1] == "0"
     assert command[command.index("--scorecam_batch_size") + 1] == "16"
+    assert command[command.index("--output_dir") + 1] == str(Path("/results/cam"))
     assert command[command.index("--target_class") + 1] == "positive"

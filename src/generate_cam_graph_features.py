@@ -16,7 +16,7 @@ from data.graph_features import (
     heatmap_set_sha256,
     validate_heatmap_paths,
 )
-from model_explanation.cam_io import heatmap_path, resolve_image_path
+from model_explanation.cam_io import heatmap_directory, heatmap_path, resolve_image_path
 from settings import IMG_SIZE
 from utils.atom_descriptor_metadata import write_atom_descriptor_metadata
 from utils.split import make_split_csv_paths
@@ -56,6 +56,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--include_bonds", action="store_true")
     parser.add_argument("--data_dir", type=Path, default=Path("../data"))
+    parser.add_argument("--cam_dir", type=Path, default=Path("../results/cam"))
     parser.add_argument("--output_dir", type=Path, default=None)
     return parser.parse_args()
 
@@ -91,9 +92,21 @@ def main() -> None:
         image_paths = [
             resolve_image_path(value, csv_path) for value in frame["img_path"]
         ]
+        directories_by_method = {
+            method: heatmap_directory(
+                args.cam_dir,
+                dataset_name,
+                args.split_type,
+                args.split_seed,
+                args.source_run_id,
+                method,
+                heatmap_target,
+            )
+            for method in args.cam_methods
+        }
         paths_by_method = {
             method: [
-                heatmap_path(image_path, args.source_run_id, method, heatmap_target)
+                heatmap_path(image_path, directories_by_method[method])
                 for image_path in image_paths
             ]
             for method in args.cam_methods

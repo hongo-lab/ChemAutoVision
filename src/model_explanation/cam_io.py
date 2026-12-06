@@ -11,6 +11,7 @@ import numpy as np
 import tensorflow as tf
 
 from settings import IMG_SIZE
+from utils.split import make_split_prefix
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -48,20 +49,30 @@ def preprocess_image(path: Path) -> np.ndarray:
     return load_image_uint8(path).astype(np.float32)[None] / 255.0
 
 
-def heatmap_path(
-    image_path: Path,
+def heatmap_directory(
+    output_root: Path,
+    dataset_name: str,
+    split_type: str,
+    split_seed: int | None,
     source_run_id: str,
     method: str,
     target_policy: str,
 ) -> Path:
+    split_directory = make_split_prefix(split_type, split_seed).removesuffix("_")
+    if not split_directory:
+        split_directory = split_type
     return (
-        image_path.parent
-        / "cams"
+        output_root
+        / dataset_name
+        / split_directory
         / source_run_id
         / method
         / target_policy
-        / image_path.with_suffix(".npy").name
     )
+
+
+def heatmap_path(image_path: Path, output_directory: Path) -> Path:
+    return output_directory / image_path.with_suffix(".npy").name
 
 
 def no_signal_path(path: Path) -> Path:

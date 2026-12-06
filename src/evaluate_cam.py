@@ -18,6 +18,7 @@ from model_explanation.cam_generation import (
     validate_heatmap,
 )
 from model_explanation.cam_io import (
+    heatmap_directory,
     heatmap_path,
     load_image_uint8,
     no_signal_path,
@@ -58,6 +59,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
     )
     parser.add_argument("--data_dir", type=Path, default=Path("../data"))
+    parser.add_argument("--cam_dir", type=Path, default=Path("../results/cam"))
     parser.add_argument("--output_dir", type=Path, default=Path("../results/cam"))
     parser.add_argument("--tracking_uri", default=None)
     parser.add_argument("--no_mlflow", action="store_true")
@@ -105,9 +107,17 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         raise ValueError(f"{csv_path} is missing columns: {sorted(missing)}")
     image_paths = [resolve_image_path(value, csv_path) for value in frame["img_path"]]
     heatmap_target = "output" if args.task_type == "regression" else args.target_class
+    heatmap_dir = heatmap_directory(
+        args.cam_dir,
+        dataset_name,
+        args.split_type,
+        args.split_seed,
+        args.source_run_id,
+        args.cam_method,
+        heatmap_target,
+    )
     heatmap_paths = [
-        heatmap_path(path, args.source_run_id, args.cam_method, heatmap_target)
-        for path in image_paths
+        heatmap_path(path, heatmap_dir) for path in image_paths
     ]
     ambiguous = [
         str(path)
