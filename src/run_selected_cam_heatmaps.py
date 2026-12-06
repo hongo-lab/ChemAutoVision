@@ -162,6 +162,8 @@ def command_for_job(job: CamJob, args: argparse.Namespace) -> list[str]:
         args.gpu,
         "--scorecam_batch_size",
         str(args.scorecam_batch_size),
+        "--output_dir",
+        str(args.output_dir),
         "--tracking_uri",
         args.tracking_uri,
     ]
@@ -192,6 +194,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--gpu", default="0")
     parser.add_argument("--scorecam-batch-size", type=int, default=32)
+    parser.add_argument("--output-dir", type=Path, default=REPO_ROOT / "results" / "cam")
     parser.add_argument("--tracking-uri", default="../mlruns")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-mlflow", action="store_true")

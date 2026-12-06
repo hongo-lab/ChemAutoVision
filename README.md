@@ -139,8 +139,13 @@ The source model run ID and explained class are part of the output path, so CAMs
 from different models or targets cannot overwrite one another:
 
 ```text
-data/images/{dataset}/cams/{source_run_id}/{cam_method}/{target_class}/{image_key}.npy
+results/cam/{dataset}/{split}/{source_run_id}/{cam_method}/{target_class}/{image_key}.npy
 ```
+
+For example, a balanced scaffold split uses a directory such as
+`results/cam/BBBP/balanced_scaffold_seed42/`. Generation manifests are stored
+beside the heatmaps as `train_generation_manifest.csv`,
+`val_generation_manifest.csv`, and `test_generation_manifest.csv`.
 
 For example, from the `src` directory:
 
