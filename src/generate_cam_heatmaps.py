@@ -11,24 +11,6 @@ import numpy as np
 import pandas as pd
 
 from data.dataset_registry import dataset_name_for_task, target_column_for_task
-from model_explanation.cam_generation import (
-    NoAttributionSignalError,
-    generate_cam_heatmap,
-    load_image_model,
-    prepare_cam_models,
-    resolve_target_class,
-    validate_cam_model_connection,
-    validate_heatmap,
-)
-from model_explanation.cam_io import (
-    atomic_save_json,
-    atomic_save_npy,
-    heatmap_directory,
-    heatmap_path,
-    no_signal_path,
-    preprocess_image,
-    resolve_image_path,
-)
 from model_explanation.cam_tracking import log_cam_run
 from settings import IMG_SIZE
 from utils.split import make_split_csv_paths
@@ -39,6 +21,28 @@ def _write_manifest(path: Path, records: list[dict[str, object]]) -> None:
     temporary = path.with_name(f"{path.name}.tmp")
     pd.DataFrame(records).to_csv(temporary, index=False)
     os.replace(temporary, path)
+
+
+def _require_tensorflow_gpu() -> list[object]:
+    """Fail before CAM generation when TensorFlow cannot use a CUDA GPU."""
+    import tensorflow as tf
+
+    try:
+        gpus = tf.config.list_physical_devices("GPU")
+    except Exception as exc:
+        raise RuntimeError(
+            "TensorFlow could not initialize a CUDA GPU; refusing to run CAM "
+            "generation on the CPU. "
+            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', 'not set')}"
+        ) from exc
+    if not gpus:
+        raise RuntimeError(
+            "No CUDA GPU is available to TensorFlow; refusing to run CAM "
+            "generation on the CPU. "
+            f"TensorFlow built with CUDA={tf.test.is_built_with_cuda()}; "
+            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', 'not set')}"
+        )
+    return list(gpus)
 
 
 def parse_args() -> argparse.Namespace:
@@ -88,6 +92,29 @@ def main() -> None:
     if args.task_type == "regression" and args.target_class != "positive":
         raise ValueError("--target_class is only meaningful for classification")
     os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
+
+    # Import the TensorFlow-dependent CAM implementation only after selecting the
+    # requested GPU.  Abort here instead of silently falling back to the CPU.
+    gpus = _require_tensorflow_gpu()
+    print(f"TensorFlow CUDA GPUs available: {gpus}", flush=True)
+    from model_explanation.cam_generation import (
+        NoAttributionSignalError,
+        generate_cam_heatmap,
+        load_image_model,
+        prepare_cam_models,
+        resolve_target_class,
+        validate_cam_model_connection,
+        validate_heatmap,
+    )
+    from model_explanation.cam_io import (
+        atomic_save_json,
+        atomic_save_npy,
+        heatmap_directory,
+        heatmap_path,
+        no_signal_path,
+        preprocess_image,
+        resolve_image_path,
+    )
 
     dataset_name = dataset_name_for_task(args.task_name)
     target_column = target_column_for_task(args.task_name)
