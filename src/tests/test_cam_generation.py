@@ -51,6 +51,41 @@ def test_prepare_cam_models_rejects_model_without_spatial_features():
         prepare_cam_models(model, "keras", input_shape=(4,))
 
 
+def test_prepare_cam_models_accepts_flat_autokeras_export():
+    inputs = tf.keras.Input(shape=(8, 8, 3))
+    features = tf.keras.layers.Conv2D(2, 3, activation="relu")(inputs)
+    pooled = tf.keras.layers.GlobalAveragePooling2D()(features)
+    outputs = tf.keras.layers.Dense(1, activation="sigmoid")(pooled)
+    model = tf.keras.Model(inputs, outputs)
+
+    models = prepare_cam_models(model, "autokeras", input_shape=(8, 8, 3))
+
+    assert models.prediction_model is model
+    assert models.cam_model is model
+    assert models.backbone is not None
+    assert models.backbone.output_shape == (None, 6, 6, 2)
+
+
+def test_prepare_cam_models_detects_small_nested_autokeras_backbone():
+    backbone_inputs = tf.keras.Input(shape=(8, 8, 3))
+    features = tf.keras.layers.Conv2D(2, 3, activation="relu")(backbone_inputs)
+    # This backbone intentionally has fewer than six layers.  Detection must
+    # be based on its spatial contract rather than an arbitrary layer count.
+    backbone = tf.keras.Model(backbone_inputs, features, name="small_backbone")
+
+    inputs = tf.keras.Input(shape=(8, 8, 3))
+    nested_features = backbone(inputs)
+    pooled = tf.keras.layers.GlobalAveragePooling2D()(nested_features)
+    outputs = tf.keras.layers.Dense(1, activation="sigmoid")(pooled)
+    model = tf.keras.Model(inputs, outputs)
+
+    models = prepare_cam_models(model, "autokeras", input_shape=(8, 8, 3))
+
+    assert models.backbone is not None
+    assert models.backbone.name == "small_backbone"
+    assert models.cam_model.output_shape == (None, 1)
+
+
 @pytest.mark.parametrize("method", ["gradcam", "layercam"])
 def test_gradient_cam_methods_run_for_an_ordinary_keras_cnn(method):
     inputs = tf.keras.Input(shape=(8, 8, 3))
