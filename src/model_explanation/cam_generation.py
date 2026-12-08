@@ -79,8 +79,7 @@ def build_cam_model_autokeras(
     layers_after_backbone: list[str] = []
     found_backbone = False
     for layer in model.layers:
-        nested_layers = getattr(layer, "layers", ())
-        if not found_backbone and len(nested_layers) > 5:
+        if not found_backbone and _is_spatial_backbone(layer):
             backbone = layer
             found_backbone = True
         elif found_backbone:
@@ -110,10 +109,20 @@ def prepare_cam_models(
             model, input_shape=input_shape
         )
         if backbone is None:
-            raise CamModelConfigurationError(
-                "AutoKeras CAM adapter could not identify a nested CNN backbone"
-            )
-        prediction_model = cam_model
+            # AutoKeras does not guarantee that exported networks retain an
+            # outer-model/nested-backbone layout.  In particular, some search
+            # results are exported as an ordinary flat Functional model.  Such
+            # a model is already suitable for CAM and should use the same
+            # spatial-layer adapter as a regular Keras model.
+            backbone = _build_activation_model(model)
+            if backbone is None:
+                raise CamModelConfigurationError(
+                    "AutoKeras CAM adapter could not identify a spatial "
+                    "feature layer (nested or flat)"
+                )
+            cam_model = layercam_model = prediction_model = model
+        else:
+            prediction_model = cam_model
     elif model_family == "keras":
         cam_model, layercam_model = model, model
         backbone = _build_activation_model(model)
@@ -125,6 +134,48 @@ def prepare_cam_models(
     else:
         raise ValueError(f"unsupported model_family: {model_family!r}")
     return CamModels(prediction_model, cam_model, backbone, layercam_model)
+
+
+def _shape_rank(shape: object) -> int | None:
+    """Return a TensorShape-like object's rank across supported Keras versions."""
+    rank = getattr(shape, "rank", None)
+    if rank is not None:
+        return int(rank)
+    try:
+        return len(tuple(shape))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_spatial_backbone(layer: tf.keras.layers.Layer) -> bool:
+    """Whether a nested model consumes and produces image-like feature maps."""
+    if not isinstance(layer, tf.keras.Model):
+        return False
+    inputs = tf.nest.flatten(layer.inputs)
+    outputs = tf.nest.flatten(layer.outputs)
+    if len(inputs) != 1 or len(outputs) != 1:
+        return False
+    if _shape_rank(inputs[0].shape) != 4 or _shape_rank(outputs[0].shape) != 4:
+        return False
+    return _contains_convolution(layer)
+
+
+def _contains_convolution(model: tf.keras.Model) -> bool:
+    """Return whether a model contains a convolution, including nested models."""
+    convolution_types = (
+        tf.keras.layers.Conv1D,
+        tf.keras.layers.Conv2D,
+        tf.keras.layers.Conv3D,
+        tf.keras.layers.DepthwiseConv2D,
+        tf.keras.layers.SeparableConv1D,
+        tf.keras.layers.SeparableConv2D,
+    )
+    for child in model.layers:
+        if isinstance(child, convolution_types):
+            return True
+        if isinstance(child, tf.keras.Model) and _contains_convolution(child):
+            return True
+    return False
 
 
 def validate_cam_model_connection(
@@ -175,15 +226,16 @@ def validate_cam_model_connection(
 def _build_activation_model(model: tf.keras.Model) -> tf.keras.Model | None:
     """Return a model ending at the deepest spatial feature layer."""
     for layer in reversed(model.layers):
-        try:
-            output_shape = tuple(layer.output_shape)
-        except (AttributeError, TypeError):
+        output_shape = getattr(layer, "output_shape", None)
+        if output_shape is None:
+            output = getattr(layer, "output", None)
+            output_shape = getattr(output, "shape", None)
+        if _shape_rank(output_shape) != 4:
             continue
-        if len(output_shape) == 4:
-            try:
-                return tf.keras.Model(model.inputs, layer.output)
-            except ValueError:
-                continue
+        try:
+            return tf.keras.Model(model.inputs, layer.output)
+        except ValueError:
+            continue
     return None
 
 
