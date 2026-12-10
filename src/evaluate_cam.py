@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
+from zipfile import BadZipFile
 
 import numpy as np
 import pandas as pd
@@ -23,6 +25,12 @@ from model_explanation.cam_io import (
     load_image_uint8,
     no_signal_path,
     resolve_image_path,
+)
+from model_explanation.cam_random_baseline import (
+    RandomBaselineData,
+    build_random_baseline,
+    load_random_baseline,
+    save_random_baseline,
 )
 from model_explanation.cam_tracking import log_cam_run
 from model_explanation.cam_iou import evaluate_iou
@@ -46,6 +54,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--subset", choices=["train", "val", "test"], default="val")
     parser.add_argument("--steps", type=int, default=10)
+    parser.add_argument("--random_baseline", action="store_true")
+    parser.add_argument("--random_repeats", type=int, default=10)
+    parser.add_argument("--random_seed", type=int, default=42)
+    parser.add_argument("--bootstrap_repeats", type=int, default=2000)
+    parser.add_argument("--perturbation_batch_size", type=int, default=32)
     parser.add_argument("--heatmap_dirs", nargs="+", type=Path)
     parser.add_argument("--dir_labels", nargs="+")
     parser.add_argument("--k_values", nargs="+", type=float, default=[5.0, 10.0, 20.0])
@@ -75,6 +88,103 @@ def _require(args: argparse.Namespace, names: list[str]) -> None:
         )
 
 
+def _dataset_signature(image_paths: list[Path], ground_truths: list[object]) -> str:
+    digest = hashlib.sha256()
+    for path, value in zip(image_paths, ground_truths):
+        resolved = path.resolve()
+        _update_digest_with_text(digest, str(resolved))
+        _update_digest_with_text(digest, "<NA>" if pd.isna(value) else str(value))
+        _update_digest_with_file(digest, resolved)
+    return digest.hexdigest()
+
+
+def _update_digest_with_text(digest, value: str) -> None:
+    encoded = value.encode("utf-8")
+    digest.update(len(encoded).to_bytes(8, "little"))
+    digest.update(encoded)
+
+
+def _update_digest_with_file(digest, path: Path) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"file to hash does not exist: {path}")
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+
+
+def _path_content_sha256(path: Path) -> str:
+    resolved = path.resolve()
+    digest = hashlib.sha256()
+    if resolved.is_file():
+        _update_digest_with_text(digest, resolved.name)
+        _update_digest_with_file(digest, resolved)
+    elif resolved.is_dir():
+        files = sorted(item for item in resolved.rglob("*") if item.is_file())
+        if not files:
+            raise ValueError(f"directory to hash contains no files: {resolved}")
+        for item in files:
+            _update_digest_with_text(digest, item.relative_to(resolved).as_posix())
+            _update_digest_with_file(digest, item)
+    else:
+        raise FileNotFoundError(f"path to hash does not exist: {resolved}")
+    return digest.hexdigest()
+
+
+def _bootstrap_mean_ci(
+    values: np.ndarray, *, repeats: int, seed: int
+) -> tuple[float, float]:
+    values = np.asarray(values, dtype=float)
+    if not len(values):
+        return float("nan"), float("nan")
+    if len(values) == 1:
+        value = float(values[0])
+        return value, value
+    rng = np.random.default_rng(seed)
+    means = np.empty(repeats, dtype=float)
+    for index in range(repeats):
+        means[index] = rng.choice(values, size=len(values), replace=True).mean()
+    lower, upper = np.quantile(means, [0.025, 0.975])
+    return float(lower), float(upper)
+
+
+def _write_faithfulness_summary(
+    results: pd.DataFrame,
+    output_path: Path,
+    *,
+    bootstrap_repeats: int,
+    bootstrap_seed: int,
+) -> None:
+    evaluated = results[results["status"] == "evaluated"]
+    records: list[dict[str, object]] = []
+    for index, metric in enumerate(("deletion", "insertion")):
+        cam = evaluated[f"{metric}_auc"].to_numpy(dtype=float)
+        random = evaluated[f"random_{metric}_auc_mean"].to_numpy(dtype=float)
+        gain = evaluated[f"{metric}_gain"].to_numpy(dtype=float)
+        lower, upper = _bootstrap_mean_ci(
+            gain,
+            repeats=bootstrap_repeats,
+            seed=bootstrap_seed + index,
+        )
+        records.append(
+            {
+                "metric": metric,
+                "n_molecules": len(evaluated),
+                "cam_mean": float(cam.mean()) if len(cam) else float("nan"),
+                "cam_std": float(cam.std(ddof=1)) if len(cam) > 1 else 0.0,
+                "random_mean": (float(random.mean()) if len(random) else float("nan")),
+                "random_std": (float(random.std(ddof=1)) if len(random) > 1 else 0.0),
+                "gain_mean": float(gain.mean()) if len(gain) else float("nan"),
+                "gain_std": (float(gain.std(ddof=1)) if len(gain) > 1 else 0.0),
+                "gain_ci_lower": lower,
+                "gain_ci_upper": upper,
+                "fraction_gain_positive": (
+                    float((gain > 0).mean()) if len(gain) else float("nan")
+                ),
+            }
+        )
+    pd.DataFrame.from_records(records).to_csv(output_path, index=False)
+
+
 def run_faithfulness(args: argparse.Namespace) -> None:
     _require(
         args,
@@ -89,6 +199,15 @@ def run_faithfulness(args: argparse.Namespace) -> None:
     )
     if args.steps < 1:
         raise ValueError("--steps must be at least 1")
+    if args.perturbation_batch_size < 1:
+        raise ValueError("--perturbation_batch_size must be at least 1")
+    if args.random_baseline:
+        if args.task_type != "classification":
+            raise ValueError("--random_baseline supports classification only")
+        if args.random_repeats < 1:
+            raise ValueError("--random_repeats must be at least 1")
+        if args.bootstrap_repeats < 1:
+            raise ValueError("--bootstrap_repeats must be at least 1")
     dataset_name = dataset_name_for_task(args.task_name)
     target_column = target_column_for_task(args.task_name)
     csv_path = make_split_csv_paths(
@@ -106,6 +225,7 @@ def run_faithfulness(args: argparse.Namespace) -> None:
     if missing:
         raise ValueError(f"{csv_path} is missing columns: {sorted(missing)}")
     image_paths = [resolve_image_path(value, csv_path) for value in frame["img_path"]]
+    ground_truths = frame[target_column].tolist()
     heatmap_target = "output" if args.task_type == "regression" else args.target_class
     heatmap_dir = heatmap_directory(
         args.cam_dir,
@@ -116,9 +236,7 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         args.cam_method,
         heatmap_target,
     )
-    heatmap_paths = [
-        heatmap_path(path, heatmap_dir) for path in image_paths
-    ]
+    heatmap_paths = [heatmap_path(path, heatmap_dir) for path in image_paths]
     ambiguous = [
         str(path)
         for path in heatmap_paths
@@ -141,6 +259,99 @@ def run_faithfulness(args: argparse.Namespace) -> None:
 
     model = load_image_model(args.model_path, args.model_family)
     models = prepare_cam_models(model, args.model_family, tuple(IMG_SIZE))
+    random_data: RandomBaselineData | None = None
+    if args.random_baseline:
+        random_output = (
+            args.output_dir
+            / "faithfulness"
+            / args.source_run_id
+            / "random"
+            / heatmap_target
+        )
+        prefix = (
+            f"{args.subset}_random_seed{args.random_seed}_"
+            f"r{args.random_repeats}_steps{args.steps}"
+        )
+        random_curves_path = random_output / f"{prefix}_curves.npz"
+        random_trials_path = random_output / f"{prefix}_trials.csv.gz"
+        random_metadata_path = random_output / f"{prefix}.meta.json"
+        seed_context = "|".join(
+            [
+                dataset_name,
+                args.split_type,
+                str(args.split_seed),
+                args.subset,
+                heatmap_target,
+            ]
+        )
+        random_metadata: dict[str, object] = {
+            "source_run_id": args.source_run_id,
+            "model_path": str(Path(args.model_path).resolve()),
+            "model_content_sha256": _path_content_sha256(Path(args.model_path)),
+            "model_family": args.model_family,
+            "task_type": args.task_type,
+            "target_class": heatmap_target,
+            "dataset": dataset_name,
+            "target_column": target_column,
+            "split_type": args.split_type,
+            "split_seed": args.split_seed,
+            "label_scheme": args.label_scheme,
+            "subset": args.subset,
+            "steps": args.steps,
+            "random_seed": args.random_seed,
+            "random_repeats": args.random_repeats,
+            "perturbation_batch_size": args.perturbation_batch_size,
+            "perturbation_baseline": "white_255",
+            "seed_context": seed_context,
+            "dataset_signature": _dataset_signature(image_paths, ground_truths),
+        }
+        cache_paths = [
+            random_curves_path,
+            random_trials_path,
+            random_metadata_path,
+        ]
+        existing_cache_paths = [path for path in cache_paths if path.exists()]
+        if existing_cache_paths and len(existing_cache_paths) != len(cache_paths):
+            print(
+                "discarding incomplete random baseline cache: "
+                + ", ".join(str(path) for path in existing_cache_paths)
+            )
+            for path in existing_cache_paths:
+                path.unlink()
+        elif len(existing_cache_paths) == len(cache_paths):
+            try:
+                random_data = load_random_baseline(
+                    curves_path=random_curves_path,
+                    metadata_path=random_metadata_path,
+                    expected_metadata=random_metadata,
+                )
+            except (BadZipFile, EOFError, KeyError, OSError, ValueError) as error:
+                print(f"discarding stale random baseline cache: {error}")
+                for path in cache_paths:
+                    path.unlink(missing_ok=True)
+            else:
+                print(f"loaded random baseline cache: {random_curves_path}")
+        if random_data is None:
+            random_data = build_random_baseline(
+                models.prediction_model,
+                image_paths,
+                ground_truths,
+                target_mode=args.target_class,
+                steps=args.steps,
+                repeats=args.random_repeats,
+                base_seed=args.random_seed,
+                seed_context=seed_context,
+                batch_size=args.perturbation_batch_size,
+            )
+            save_random_baseline(
+                random_data,
+                curves_path=random_curves_path,
+                trials_path=random_trials_path,
+                metadata_path=random_metadata_path,
+                metadata=random_metadata,
+            )
+            print(f"saved random baseline cache: {random_curves_path}")
+
     records: list[dict[str, object]] = []
     deletion_scores: list[np.ndarray] = []
     insertion_scores: list[np.ndarray] = []
@@ -176,14 +387,21 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         target_class = None
         probability = None
         if args.task_type == "classification":
-            probability = float(
-                np.asarray(
-                    models.prediction_model(image[None] / 255.0, training=False)
-                ).reshape(-1)[0]
-            )
-            target_class = resolve_target_class(
-                args.target_class, probability, row[target_column]
-            )
+            if random_data is not None:
+                probability = float(random_data.positive_probabilities[row_number])
+                target_class = int(random_data.target_classes[row_number])
+            else:
+                probability = float(
+                    np.asarray(
+                        models.prediction_model(
+                            image.astype(np.float32)[None] / 255.0,
+                            training=False,
+                        )
+                    ).reshape(-1)[0]
+                )
+                target_class = resolve_target_class(
+                    args.target_class, probability, row[target_column]
+                )
         result = evaluate_faithfulness(
             models.prediction_model,
             image,
@@ -191,6 +409,7 @@ def run_faithfulness(args: argparse.Namespace) -> None:
             steps=args.steps,
             task_type=args.task_type,
             target_class=target_class,
+            batch_size=args.perturbation_batch_size,
         )
         records.append(
             {
@@ -222,6 +441,32 @@ def run_faithfulness(args: argparse.Namespace) -> None:
     )
     output.mkdir(parents=True, exist_ok=True)
     results = pd.DataFrame(records)
+    if random_data is not None:
+        if not np.array_equal(
+            random_data.row_numbers, results["row_number"].to_numpy(dtype=np.int64)
+        ):
+            raise RuntimeError("random baseline rows do not match CAM result rows")
+        random_deletion_mean = random_data.deletion_auc.mean(axis=1)
+        random_insertion_mean = random_data.insertion_auc.mean(axis=1)
+        ddof = 1 if random_data.repeats > 1 else 0
+        results["positive_probability"] = random_data.positive_probabilities
+        results["target_class"] = random_data.target_classes
+        results["original_target_score"] = random_data.original_target_scores
+        results["white_target_score"] = random_data.white_target_scores
+        results["random_deletion_auc_mean"] = random_deletion_mean
+        results["random_deletion_auc_std"] = random_data.deletion_auc.std(
+            axis=1, ddof=ddof
+        )
+        results["random_insertion_auc_mean"] = random_insertion_mean
+        results["random_insertion_auc_std"] = random_data.insertion_auc.std(
+            axis=1, ddof=ddof
+        )
+        results["deletion_gain"] = (
+            results["random_deletion_auc_mean"] - results["deletion_auc"]
+        )
+        results["insertion_gain"] = (
+            results["insertion_auc"] - results["random_insertion_auc_mean"]
+        )
     results.to_csv(output / f"{args.subset}_results.csv", index=False)
     np.save(output / f"{args.subset}_ratios.npy", ratios, allow_pickle=False)
     curve_shape = (0, len(ratios))
@@ -239,6 +484,13 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         else np.empty(curve_shape, dtype=np.float32),
         allow_pickle=False,
     )
+    if random_data is not None:
+        _write_faithfulness_summary(
+            results,
+            output / f"{args.subset}_faithfulness_summary.csv",
+            bootstrap_repeats=args.bootstrap_repeats,
+            bootstrap_seed=args.random_seed,
+        )
     evaluated = results[results["status"] == "evaluated"]
     n_no_signal = int((results["status"] == "no_signal").sum())
     valid_rate = len(evaluated) / len(results) if len(results) else float("nan")

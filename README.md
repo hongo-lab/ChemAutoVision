@@ -165,6 +165,37 @@ python generate_cam_heatmaps.py \
 `ground_truth`, because selecting an explanation target from the true label
 would leak the target into the graph-model input.
 
+For classification tasks, faithfulness evaluation can compare CAM-ordered
+deletion and insertion curves with repeated random-order baselines:
+
+```bash
+python evaluate_cam.py \
+  --eval_type faithfulness \
+  --task_name BBBP \
+  --model_path ../models/example.h5 \
+  --source_run_id SOURCE_MLFLOW_RUN_ID \
+  --model_family autokeras \
+  --task_type classification \
+  --cam_method gradcam \
+  --target_class positive \
+  --random_baseline \
+  --random_repeats 10 \
+  --random_seed 10 \
+  --no_mlflow
+```
+
+Every molecule and repeat receives a deterministic seed derived from the base
+seed, molecule key, repeat index, dataset, and split. The same random pixel
+ordering is used for that repeat's deletion and insertion curves. Random curves
+are cached outside the CAM-method directory and reused by GradCAM, ScoreCAM,
+and LayerCAM. Per-step prediction scores are stored in compressed NPZ files,
+per-repeat seeds and AUCs in `*.csv.gz`, and paired CAM-versus-random gains in
+the method's `*_results.csv`. The random baseline is intentionally restricted
+to classification tasks. Cache metadata hashes the model and source image
+contents, so replacing either invalidates the cache. Cache files are published
+atomically with metadata written last; incomplete or stale caches are discarded
+and recomputed automatically.
+
 Generate strict Chemprop per-atom features after all requested heatmaps exist:
 
 ```bash
