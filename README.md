@@ -191,7 +191,10 @@ are cached outside the CAM-method directory and reused by GradCAM, ScoreCAM,
 and LayerCAM. Per-step prediction scores are stored in compressed NPZ files,
 per-repeat seeds and AUCs in `*.csv.gz`, and paired CAM-versus-random gains in
 the method's `*_results.csv`. The random baseline is intentionally restricted
-to classification tasks.
+to classification tasks. Cache metadata hashes the model and source image
+contents, so replacing either invalidates the cache. Cache files are published
+atomically with metadata written last; incomplete or stale caches are discarded
+and recomputed automatically.
 
 Generate strict Chemprop per-atom features after all requested heatmaps exist:
 

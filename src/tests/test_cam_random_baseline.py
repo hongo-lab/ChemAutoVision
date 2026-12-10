@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import model_explanation.cam_random_baseline as random_baseline_module
 from model_explanation.cam_random_baseline import (
     RandomBaselineData,
     load_random_baseline,
@@ -91,3 +92,33 @@ def test_random_baseline_rejects_stale_metadata(tmp_path: Path):
             metadata_path=metadata,
             expected_metadata={"dataset": "hERG"},
         )
+
+
+def test_interrupted_save_does_not_publish_metadata_marker(tmp_path: Path, monkeypatch):
+    curves = tmp_path / "curves.npz"
+    trials = tmp_path / "trials.csv.gz"
+    metadata = tmp_path / "curves.meta.json"
+    real_replace = random_baseline_module.os.replace
+    replace_calls = 0
+
+    def fail_during_publish(source, destination):
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_calls == 2:
+            raise OSError("simulated interruption")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(random_baseline_module.os, "replace", fail_during_publish)
+
+    with pytest.raises(OSError, match="simulated interruption"):
+        save_random_baseline(
+            _baseline_data(),
+            curves_path=curves,
+            trials_path=trials,
+            metadata_path=metadata,
+            metadata={"dataset": "BBBP"},
+        )
+
+    assert curves.exists()
+    assert not metadata.exists()
+    assert not list(tmp_path.glob(".*.tmp"))

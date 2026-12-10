@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+import model_explanation.cam_faithfulness as faithfulness_module
 from model_explanation.cam_faithfulness import (
     _top_n_mask,
     derive_repeat_seed,
@@ -85,3 +86,27 @@ def test_random_baseline_persists_each_repeat_curve_and_shared_endpoints():
     assert not np.array_equal(
         result["deletion_scores"][0], result["deletion_scores"][1]
     )
+
+
+def test_random_order_is_validated_once_per_repeat(monkeypatch):
+    image = np.arange(4 * 4 * 3, dtype=np.uint8).reshape(4, 4, 3)
+    real_validate = faithfulness_module._validate_pixel_order
+    validation_calls = 0
+
+    def count_validation(order, image_shape):
+        nonlocal validation_calls
+        validation_calls += 1
+        return real_validate(order, image_shape)
+
+    monkeypatch.setattr(faithfulness_module, "_validate_pixel_order", count_validation)
+
+    evaluate_random_baseline(
+        MeanModel(),
+        image,
+        repeat_seeds=[101, 202],
+        steps=2,
+        target_class=1,
+        batch_size=3,
+    )
+
+    assert validation_calls == 2

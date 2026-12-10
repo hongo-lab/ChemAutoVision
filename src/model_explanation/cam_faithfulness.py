@@ -38,13 +38,25 @@ def _mask_from_order(
 ) -> np.ndarray:
     if not 0.0 <= ratio <= 1.0:
         raise ValueError(f"ratio must be in [0, 1], got {ratio}")
+    order = _validate_pixel_order(order, image_shape)
+    return _mask_from_validated_order(order, image_shape, ratio)
+
+
+def _validate_pixel_order(
+    order: np.ndarray, image_shape: tuple[int, int]
+) -> np.ndarray:
     order = np.asarray(order)
     size = int(np.prod(image_shape))
     if order.shape != (size,):
         raise ValueError(f"order must have shape ({size},), got {order.shape}")
-    if not np.array_equal(np.sort(order), np.arange(size)):
+    if not np.issubdtype(order.dtype, np.integer):
+        raise ValueError("order must contain integer pixel indices")
+    if size and (int(order.min()) < 0 or int(order.max()) >= size):
+        raise ValueError("order contains an out-of-range pixel index")
+    counts = np.bincount(order.astype(np.intp, copy=False), minlength=size)
+    if not np.all(counts == 1):
         raise ValueError("order must be a permutation of all pixel indices")
-    return _mask_from_validated_order(order, image_shape, ratio)
+    return order
 
 
 def _mask_from_validated_order(
@@ -137,15 +149,15 @@ def _compute_curve_from_order(
     task_type: str,
     target_class: int | None,
     batch_size: int,
+    validate_order: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     if steps < 1:
         raise ValueError("steps must be at least 1")
     if mode not in {"deletion", "insertion"}:
         raise ValueError(f"unsupported curve mode: {mode}")
     ratios = np.linspace(0.0, 1.0, steps + 1)
-    # Validate the permutation once; doing it for every curve point is expensive
-    # for full-resolution CAMs.
-    _mask_from_order(order, image.shape[:2], 0.0)
+    if validate_order:
+        order = _validate_pixel_order(order, image.shape[:2])
     images: list[np.ndarray] = []
     for ratio in ratios:
         mask = _mask_from_validated_order(order, image.shape[:2], float(ratio))
@@ -266,6 +278,7 @@ def evaluate_random_baseline(
     ratios = np.linspace(0.0, 1.0, steps + 1)
     for seed in seeds:
         order = random_pixel_order(image.shape[:2], seed=int(seed))
+        order = _validate_pixel_order(order, image.shape[:2])
         deletion_x, deletion_y = _compute_curve_from_order(
             model,
             image,
@@ -275,6 +288,7 @@ def evaluate_random_baseline(
             task_type="classification",
             target_class=target_class,
             batch_size=batch_size,
+            validate_order=False,
         )
         insertion_x, insertion_y = _compute_curve_from_order(
             model,
@@ -285,6 +299,7 @@ def evaluate_random_baseline(
             task_type="classification",
             target_class=target_class,
             batch_size=batch_size,
+            validate_order=False,
         )
         if not np.array_equal(deletion_x, ratios) or not np.array_equal(
             insertion_x, ratios

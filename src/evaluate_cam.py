@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from zipfile import BadZipFile
 
 import numpy as np
 import pandas as pd
@@ -88,12 +89,45 @@ def _require(args: argparse.Namespace, names: list[str]) -> None:
 
 
 def _dataset_signature(image_paths: list[Path], ground_truths: list[object]) -> str:
-    rows = [
-        [str(path.resolve()), None if pd.isna(value) else str(value)]
-        for path, value in zip(image_paths, ground_truths)
-    ]
-    payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256()
+    for path, value in zip(image_paths, ground_truths):
+        resolved = path.resolve()
+        _update_digest_with_text(digest, str(resolved))
+        _update_digest_with_text(digest, "<NA>" if pd.isna(value) else str(value))
+        _update_digest_with_file(digest, resolved)
+    return digest.hexdigest()
+
+
+def _update_digest_with_text(digest, value: str) -> None:
+    encoded = value.encode("utf-8")
+    digest.update(len(encoded).to_bytes(8, "little"))
+    digest.update(encoded)
+
+
+def _update_digest_with_file(digest, path: Path) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"file to hash does not exist: {path}")
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+
+
+def _path_content_sha256(path: Path) -> str:
+    resolved = path.resolve()
+    digest = hashlib.sha256()
+    if resolved.is_file():
+        _update_digest_with_text(digest, resolved.name)
+        _update_digest_with_file(digest, resolved)
+    elif resolved.is_dir():
+        files = sorted(item for item in resolved.rglob("*") if item.is_file())
+        if not files:
+            raise ValueError(f"directory to hash contains no files: {resolved}")
+        for item in files:
+            _update_digest_with_text(digest, item.relative_to(resolved).as_posix())
+            _update_digest_with_file(digest, item)
+    else:
+        raise FileNotFoundError(f"path to hash does not exist: {resolved}")
+    return digest.hexdigest()
 
 
 def _bootstrap_mean_ci(
@@ -253,6 +287,7 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         random_metadata: dict[str, object] = {
             "source_run_id": args.source_run_id,
             "model_path": str(Path(args.model_path).resolve()),
+            "model_content_sha256": _path_content_sha256(Path(args.model_path)),
             "model_family": args.model_family,
             "task_type": args.task_type,
             "target_class": heatmap_target,
@@ -277,18 +312,26 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         ]
         existing_cache_paths = [path for path in cache_paths if path.exists()]
         if existing_cache_paths and len(existing_cache_paths) != len(cache_paths):
-            raise RuntimeError(
-                "random baseline cache is incomplete: "
+            print(
+                "discarding incomplete random baseline cache: "
                 + ", ".join(str(path) for path in existing_cache_paths)
             )
-        if len(existing_cache_paths) == len(cache_paths):
-            random_data = load_random_baseline(
-                curves_path=random_curves_path,
-                metadata_path=random_metadata_path,
-                expected_metadata=random_metadata,
-            )
-            print(f"loaded random baseline cache: {random_curves_path}")
-        else:
+            for path in existing_cache_paths:
+                path.unlink()
+        elif len(existing_cache_paths) == len(cache_paths):
+            try:
+                random_data = load_random_baseline(
+                    curves_path=random_curves_path,
+                    metadata_path=random_metadata_path,
+                    expected_metadata=random_metadata,
+                )
+            except (BadZipFile, EOFError, KeyError, OSError, ValueError) as error:
+                print(f"discarding stale random baseline cache: {error}")
+                for path in cache_paths:
+                    path.unlink(missing_ok=True)
+            else:
+                print(f"loaded random baseline cache: {random_curves_path}")
+        if random_data is None:
             random_data = build_random_baseline(
                 models.prediction_model,
                 image_paths,

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -171,21 +173,14 @@ def save_random_baseline(
     metadata: dict[str, object],
 ) -> None:
     curves_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        curves_path,
-        row_numbers=data.row_numbers,
-        image_keys=data.image_keys,
-        ratios=data.ratios,
-        positive_probabilities=data.positive_probabilities,
-        target_classes=data.target_classes,
-        original_target_scores=data.original_target_scores,
-        white_target_scores=data.white_target_scores,
-        repeat_seeds=data.repeat_seeds,
-        deletion_scores=data.deletion_scores,
-        insertion_scores=data.insertion_scores,
-        deletion_auc=data.deletion_auc,
-        insertion_auc=data.insertion_auc,
+    final_paths = (curves_path, trials_path, metadata_path)
+    for path in final_paths:
+        for stale in path.parent.glob(f".{path.name}.*.tmp"):
+            stale.unlink(missing_ok=True)
+    temporary_paths = tuple(
+        path.with_name(f".{path.name}.{uuid4().hex}.tmp") for path in final_paths
     )
+    curves_temporary, trials_temporary, metadata_temporary = temporary_paths
     records: list[dict[str, object]] = []
     for row_index, row_number in enumerate(data.row_numbers):
         for repeat_index in range(data.repeats):
@@ -203,13 +198,40 @@ def save_random_baseline(
                     ),
                 }
             )
-    pd.DataFrame.from_records(records).to_csv(
-        trials_path, index=False, compression="gzip"
-    )
     payload = {"schema_version": SCHEMA_VERSION, **metadata}
-    metadata_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    try:
+        with curves_temporary.open("wb") as handle:
+            np.savez_compressed(
+                handle,
+                row_numbers=data.row_numbers,
+                image_keys=data.image_keys,
+                ratios=data.ratios,
+                positive_probabilities=data.positive_probabilities,
+                target_classes=data.target_classes,
+                original_target_scores=data.original_target_scores,
+                white_target_scores=data.white_target_scores,
+                repeat_seeds=data.repeat_seeds,
+                deletion_scores=data.deletion_scores,
+                insertion_scores=data.insertion_scores,
+                deletion_auc=data.deletion_auc,
+                insertion_auc=data.insertion_auc,
+            )
+        pd.DataFrame.from_records(records).to_csv(
+            trials_temporary, index=False, compression="gzip"
+        )
+        metadata_temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        # Metadata is the commit marker. Remove an old marker before replacing
+        # data files, then publish the new marker only after both are complete.
+        metadata_path.unlink(missing_ok=True)
+        os.replace(curves_temporary, curves_path)
+        os.replace(trials_temporary, trials_path)
+        os.replace(metadata_temporary, metadata_path)
+    finally:
+        for path in temporary_paths:
+            path.unlink(missing_ok=True)
 
 
 def load_random_baseline(
