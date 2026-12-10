@@ -3,7 +3,10 @@ import pytest
 
 from model_explanation.cam_faithfulness import (
     _top_n_mask,
+    derive_repeat_seed,
     evaluate_faithfulness,
+    evaluate_random_baseline,
+    random_pixel_order,
 )
 
 
@@ -13,6 +16,11 @@ class ConstantModel:
 
     def __call__(self, inputs, training=False):
         return np.full((len(inputs), 1), self.probability, dtype=np.float32)
+
+
+class MeanModel:
+    def __call__(self, inputs, training=False):
+        return np.asarray(inputs).mean(axis=(1, 2, 3), keepdims=True)
 
 
 def test_top_n_mask_selects_exact_count_even_with_ties():
@@ -37,3 +45,43 @@ def test_faithfulness_rejects_zero_steps():
         evaluate_faithfulness(
             ConstantModel(0.2), image, heatmap, steps=0, target_class=1
         )
+
+
+def test_repeat_seeds_are_reproducible_and_repeat_specific():
+    first = derive_repeat_seed(10, "molecule", 0, context="BBBP|test")
+    assert first == derive_repeat_seed(10, "molecule", 0, context="BBBP|test")
+    assert first != derive_repeat_seed(10, "molecule", 1, context="BBBP|test")
+    assert first != derive_repeat_seed(11, "molecule", 0, context="BBBP|test")
+
+
+def test_random_pixel_order_is_a_seeded_permutation():
+    first = random_pixel_order((4, 5), seed=123)
+    second = random_pixel_order((4, 5), seed=123)
+    assert np.array_equal(first, second)
+    assert np.array_equal(np.sort(first), np.arange(20))
+
+
+def test_random_baseline_persists_each_repeat_curve_and_shared_endpoints():
+    image = np.arange(4 * 4 * 3, dtype=np.uint8).reshape(4, 4, 3)
+    result = evaluate_random_baseline(
+        MeanModel(),
+        image,
+        repeat_seeds=[101, 202],
+        steps=4,
+        target_class=1,
+        batch_size=3,
+    )
+
+    assert result["deletion_scores"].shape == (2, 5)
+    assert result["insertion_scores"].shape == (2, 5)
+    assert result["deletion_auc"].shape == (2,)
+    assert result["insertion_auc"].shape == (2,)
+    assert np.allclose(
+        result["deletion_scores"][:, 0], result["insertion_scores"][:, -1]
+    )
+    assert np.allclose(
+        result["deletion_scores"][:, -1], result["insertion_scores"][:, 0]
+    )
+    assert not np.array_equal(
+        result["deletion_scores"][0], result["deletion_scores"][1]
+    )
