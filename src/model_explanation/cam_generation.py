@@ -18,6 +18,7 @@ import tensorflow as tf
 
 CamMethod = Literal["gradcam", "scorecam", "layercam"]
 TargetClass = Literal["positive", "negative", "predicted", "ground_truth"]
+ScorecamScoreSpace = Literal["logit", "probability_legacy"]
 
 
 class NoAttributionSignalError(ValueError):
@@ -49,6 +50,8 @@ class CamModels:
     cam_model: tf.keras.Model
     backbone: tf.keras.Model | None
     layercam_model: tf.keras.Model
+    target_layer_name: str | None = None
+    target_feature_shape: tuple[int, int, int] | None = None
 
 
 def load_image_model(model_path: str | Path, model_family: str) -> tf.keras.Model:
@@ -102,6 +105,9 @@ def prepare_cam_models(
     model: tf.keras.Model,
     model_family: str,
     input_shape: tuple[int, int, int] = (256, 256, 3),
+    *,
+    target_layer: str | None = None,
+    target_resolution: int | None = None,
 ) -> CamModels:
     """Return prediction and CAM views for a loaded model."""
     if model_family == "autokeras":
@@ -133,7 +139,90 @@ def prepare_cam_models(
         prediction_model = model
     else:
         raise ValueError(f"unsupported model_family: {model_family!r}")
-    return CamModels(prediction_model, cam_model, backbone, layercam_model)
+    if target_layer is not None and target_resolution is not None:
+        raise ValueError("target_layer and target_resolution are mutually exclusive")
+    resolved_name = None
+    resolved_shape = None
+    if target_layer is not None or target_resolution is not None:
+        resolved = resolve_cam_target_layer(
+            cam_model,
+            default_backbone=backbone,
+            layer_name=target_layer,
+            resolution=target_resolution,
+        )
+        backbone = tf.keras.Model(cam_model.inputs, resolved.output)
+        resolved_name = resolved.name
+        resolved_shape = tuple(int(value) for value in resolved.output_shape[1:])
+    return CamModels(
+        prediction_model,
+        cam_model,
+        backbone,
+        layercam_model,
+        resolved_name,
+        resolved_shape,
+    )
+
+
+def resolve_cam_target_layer(
+    model: tf.keras.Model,
+    *,
+    default_backbone: tf.keras.Model | None,
+    layer_name: str | None = None,
+    resolution: int | None = None,
+) -> tf.keras.layers.Layer:
+    """Resolve an explicit connected spatial feature layer for CAM.
+
+    At an intermediate resolution, a stage-ending residual merge is preferred
+    over a convolution inside the following downsampling block. At the final
+    backbone resolution, the backbone output itself remains preferred.
+    """
+    if layer_name is not None and resolution is not None:
+        raise ValueError("layer_name and resolution are mutually exclusive")
+    if layer_name is not None:
+        try:
+            layer = model.get_layer(layer_name)
+        except ValueError as exc:
+            raise CamModelConfigurationError(
+                f"CAM target layer not found: {layer_name!r}"
+            ) from exc
+        if _shape_rank(getattr(layer, "output_shape", None)) != 4:
+            raise CamModelConfigurationError(
+                f"CAM target layer {layer_name!r} is not spatial: "
+                f"{getattr(layer, 'output_shape', None)}"
+            )
+        return layer
+    if resolution is None or resolution < 1:
+        raise ValueError("target CAM resolution must be a positive integer")
+
+    if default_backbone is not None:
+        shape = getattr(default_backbone, "output_shape", None)
+        if (
+            _shape_rank(shape) == 4
+            and int(shape[1]) == resolution
+            and int(shape[2]) == resolution
+        ):
+            return model.get_layer(default_backbone.layers[-1].name)
+
+    candidates = []
+    for layer in model.layers:
+        shape = getattr(layer, "output_shape", None)
+        if _shape_rank(shape) != 4:
+            continue
+        if int(shape[1]) == resolution and int(shape[2]) == resolution:
+            candidates.append(layer)
+    if not candidates:
+        raise CamModelConfigurationError(
+            f"model has no {resolution}x{resolution} spatial CAM layer"
+        )
+    residual_merges = [
+        layer for layer in candidates if isinstance(layer, tf.keras.layers.Add)
+    ]
+    if residual_merges:
+        return residual_merges[-1]
+    activations = [
+        layer for layer in candidates if isinstance(layer, tf.keras.layers.Activation)
+    ]
+    return (activations or candidates)[-1]
 
 
 def _shape_rank(shape: object) -> int | None:
@@ -337,6 +426,7 @@ def scorecam(
     target_class: int | None,
     task_type: str,
     batch_size: int = 32,
+    score_space: ScorecamScoreSpace = "logit",
 ) -> np.ndarray:
     """Compute Score-CAM as defined in Wang et al. (CVPRW 2020).
 
@@ -369,11 +459,22 @@ def scorecam(
         if task_type == "regression":
             return predictions.astype(np.float32)
         if task_type == "classification":
-            if target_class == 1:
-                return predictions.astype(np.float32)
-            if target_class == 0:
-                return (1.0 - predictions).astype(np.float32)
-            raise ValueError("classification ScoreCAM requires target_class 0 or 1")
+            if target_class not in (0, 1):
+                raise ValueError("classification ScoreCAM requires target_class 0 or 1")
+            if score_space == "probability_legacy":
+                target_scores = predictions if target_class == 1 else 1.0 - predictions
+                return target_scores.astype(np.float32)
+            if score_space != "logit":
+                raise ValueError(f"unsupported ScoreCAM score space: {score_space!r}")
+            if np.any(predictions < 0.0) or np.any(predictions > 1.0):
+                raise ValueError(
+                    "logit ScoreCAM expects a one-output sigmoid probability model"
+                )
+            epsilon = np.finfo(np.float32).eps
+            probabilities = np.clip(predictions, epsilon, 1.0 - epsilon)
+            positive_logits = np.log(probabilities) - np.log1p(-probabilities)
+            target_logits = positive_logits if target_class == 1 else -positive_logits
+            return target_logits.astype(np.float32)
         raise ValueError(f"unsupported task_type: {task_type!r}")
 
     baseline = np.ones_like(inputs, dtype=np.float32)
@@ -433,6 +534,7 @@ def generate_cam_heatmap(
     task_type: str,
     target_class: int | None = None,
     scorecam_batch_size: int = 32,
+    scorecam_score_space: ScorecamScoreSpace = "logit",
 ) -> np.ndarray:
     """Generate one normalized CAM heatmap."""
     batch = tf.convert_to_tensor(inputs, dtype=tf.float32)
@@ -455,6 +557,7 @@ def generate_cam_heatmap(
             target_class=target_class,
             task_type=task_type,
             batch_size=scorecam_batch_size,
+            score_space=scorecam_score_space,
         )
 
     from tf_keras_vis.gradcam import Gradcam
@@ -472,8 +575,10 @@ def generate_cam_heatmap(
     result = cam(
         score,
         batch,
-        penultimate_layer=-1,
-        seek_penultimate_conv_layer=True,
+        penultimate_layer=(
+            models.target_layer_name if models.target_layer_name is not None else -1
+        ),
+        seek_penultimate_conv_layer=models.target_layer_name is None,
         training=False,
         expand_cam=True,
         normalize_cam=True,

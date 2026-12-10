@@ -41,9 +41,7 @@ def test_jobs_are_partitioned_without_overlap():
 
 
 def test_classification_jobs_expand_target_classes_before_sharding():
-    jobs = build_jobs(
-        tested_models(), ("gradcam",), ("positive", "predicted")
-    )
+    jobs = build_jobs(tested_models(), ("gradcam",), ("positive", "predicted"))
 
     assert len(jobs) == 6
     assert {job.target_class for job in jobs} == {"positive", "predicted"}
@@ -69,6 +67,9 @@ def test_command_uses_test_subset_and_visible_gpu():
         subset="test",
         gpu="0",
         scorecam_batch_size=16,
+        scorecam_score_space="logit",
+        cam_layer=None,
+        cam_layer_resolution=16,
         output_dir=Path("/results/cam"),
         tracking_uri="../mlruns",
         overwrite=False,
@@ -80,5 +81,28 @@ def test_command_uses_test_subset_and_visible_gpu():
     assert command[command.index("--subset") + 1] == "test"
     assert command[command.index("--gpu") + 1] == "0"
     assert command[command.index("--scorecam_batch_size") + 1] == "16"
+    assert command[command.index("--scorecam_score_space") + 1] == "logit"
+    assert command[command.index("--cam_layer_resolution") + 1] == "16"
     assert command[command.index("--output_dir") + 1] == str(Path("/results/cam"))
     assert command[command.index("--target_class") + 1] == "positive"
+
+
+def test_command_uses_automatic_final_conv_layer_by_default():
+    job = build_jobs(tested_models().iloc[:1], ("gradcam",))[0]
+    args = SimpleNamespace(
+        subset="test",
+        gpu="0",
+        scorecam_batch_size=16,
+        scorecam_score_space="logit",
+        cam_layer=None,
+        cam_layer_resolution=None,
+        output_dir=Path("/results/cam"),
+        tracking_uri="../mlruns",
+        overwrite=False,
+        no_mlflow=False,
+    )
+
+    command = command_for_job(job, args)
+
+    assert "--cam_layer" not in command
+    assert "--cam_layer_resolution" not in command

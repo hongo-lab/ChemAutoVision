@@ -85,7 +85,9 @@ def build_jobs(
         task_name = _text(row["dataset"]) or _text(row["target"])
         source_run_id = _text(row["source_run_id"])
         if not source_run_id:
-            raise ValueError(f"source_run_id is missing for {row.get('evaluation_key', '')}")
+            raise ValueError(
+                f"source_run_id is missing for {row.get('evaluation_key', '')}"
+            )
         split_seed = (
             int(float(row["split_seed"])) if pd.notna(row["split_seed"]) else None
         )
@@ -162,6 +164,8 @@ def command_for_job(job: CamJob, args: argparse.Namespace) -> list[str]:
         args.gpu,
         "--scorecam_batch_size",
         str(args.scorecam_batch_size),
+        "--scorecam_score_space",
+        args.scorecam_score_space,
         "--output_dir",
         str(args.output_dir),
         "--tracking_uri",
@@ -171,6 +175,10 @@ def command_for_job(job: CamJob, args: argparse.Namespace) -> list[str]:
         command.extend(("--split_seed", str(job.split_seed)))
     if job.label_scheme:
         command.extend(("--label_scheme", job.label_scheme))
+    if args.cam_layer:
+        command.extend(("--cam_layer", args.cam_layer))
+    if args.cam_layer_resolution is not None:
+        command.extend(("--cam_layer_resolution", str(args.cam_layer_resolution)))
     if args.overwrite:
         command.append("--overwrite")
     if args.no_mlflow:
@@ -183,8 +191,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--shard-index", required=True, type=int)
     parser.add_argument("--num-shards", type=int, default=4)
     parser.add_argument("--results-csv", type=Path, default=DEFAULT_RESULTS_CSV)
-    parser.add_argument("--cam-methods", nargs="+", choices=CAM_METHODS, default=CAM_METHODS)
-    parser.add_argument("--subset", choices=("all", "train", "val", "test"), default="test")
+    parser.add_argument(
+        "--cam-methods", nargs="+", choices=CAM_METHODS, default=CAM_METHODS
+    )
+    parser.add_argument(
+        "--subset", choices=("all", "train", "val", "test"), default="test"
+    )
     parser.add_argument(
         "--target-class",
         nargs="+",
@@ -194,7 +206,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--gpu", default="0")
     parser.add_argument("--scorecam-batch-size", type=int, default=32)
-    parser.add_argument("--output-dir", type=Path, default=REPO_ROOT / "results" / "cam")
+    parser.add_argument(
+        "--scorecam-score-space",
+        choices=("logit", "probability_legacy"),
+        default="logit",
+    )
+    target_group = parser.add_mutually_exclusive_group()
+    target_group.add_argument("--cam-layer", default=None)
+    target_group.add_argument("--cam-layer-resolution", type=int, default=None)
+    parser.add_argument(
+        "--output-dir", type=Path, default=REPO_ROOT / "results" / "cam"
+    )
     parser.add_argument("--tracking-uri", default="../mlruns")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-mlflow", action="store_true")

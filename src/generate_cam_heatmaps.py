@@ -81,6 +81,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output_dir", type=Path, default=Path("../results/cam"))
     parser.add_argument("--gpu", default="0")
     parser.add_argument("--scorecam_batch_size", type=int, default=32)
+    parser.add_argument(
+        "--scorecam_score_space",
+        choices=["logit", "probability_legacy"],
+        default="logit",
+    )
+    target_group = parser.add_mutually_exclusive_group()
+    target_group.add_argument("--cam_layer", default=None)
+    target_group.add_argument("--cam_layer_resolution", type=int, default=None)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--tracking_uri", default=None)
     parser.add_argument("--no_mlflow", action="store_true")
@@ -143,10 +151,14 @@ def main() -> None:
         ]
 
     model = load_image_model(args.model_path, args.model_family)
-    models = prepare_cam_models(model, args.model_family, input_shape=tuple(IMG_SIZE))
-    first_image_path = next(
-        (paths[0] for paths in image_paths.values() if paths), None
+    models = prepare_cam_models(
+        model,
+        args.model_family,
+        input_shape=tuple(IMG_SIZE),
+        target_layer=args.cam_layer,
+        target_resolution=args.cam_layer_resolution,
     )
+    first_image_path = next((paths[0] for paths in image_paths.values() if paths), None)
     if first_image_path is None:
         raise ValueError("selected split contains no images")
     validate_cam_model_connection(models, preprocess_image(first_image_path))
@@ -201,9 +213,7 @@ def main() -> None:
                 continue
             if signal_path.is_file() and not args.overwrite:
                 skipped_no_signal += 1
-                existing_payload = json.loads(
-                    signal_path.read_text(encoding="utf-8")
-                )
+                existing_payload = json.loads(signal_path.read_text(encoding="utf-8"))
                 if existing_payload.get("status") != "no_signal":
                     raise ValueError(f"invalid no-signal marker: {signal_path}")
                 existing_payload["status"] = "existing_no_signal"
@@ -231,6 +241,7 @@ def main() -> None:
                     task_type=args.task_type,
                     target_class=target_class,
                     scorecam_batch_size=args.scorecam_batch_size,
+                    scorecam_score_space=args.scorecam_score_space,
                 )
             except NoAttributionSignalError as exc:
                 no_signal += 1
@@ -313,6 +324,13 @@ def main() -> None:
                 "target_class": heatmap_target,
                 "subset": args.subset,
                 "scorecam_batch_size": args.scorecam_batch_size,
+                "scorecam_score_space": args.scorecam_score_space,
+                "cam_layer": models.target_layer_name or "auto_final_conv",
+                "cam_feature_shape": (
+                    "x".join(map(str, models.target_feature_shape))
+                    if models.target_feature_shape is not None
+                    else "auto"
+                ),
             },
             metrics={
                 "n_generated": generated,
