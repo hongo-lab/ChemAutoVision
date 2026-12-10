@@ -84,6 +84,32 @@ def test_prepare_cam_models_detects_small_nested_autokeras_backbone():
     assert models.backbone is not None
     assert models.backbone.name == "small_backbone"
     assert models.cam_model.output_shape == (None, 1)
+    assert models.target_layer_name is None
+    assert models.target_feature_shape is None
+
+
+def test_prepare_cam_models_resolves_stage_end_at_requested_resolution():
+    inputs = tf.keras.Input(shape=(16, 16, 3))
+    branch = tf.keras.layers.Conv2D(3, 1)(inputs)
+    stage16 = tf.keras.layers.Add(name="stage16_add")([inputs, branch])
+    downsampled = tf.keras.layers.MaxPooling2D(2)(stage16)
+    branch8 = tf.keras.layers.Conv2D(3, 1)(downsampled)
+    stage8 = tf.keras.layers.Add(name="stage8_add")([downsampled, branch8])
+    pooled = tf.keras.layers.GlobalAveragePooling2D()(stage8)
+    outputs = tf.keras.layers.Dense(1, activation="sigmoid")(pooled)
+    model = tf.keras.Model(inputs, outputs)
+
+    models = prepare_cam_models(
+        model,
+        "keras",
+        input_shape=(16, 16, 3),
+        target_resolution=16,
+    )
+
+    assert models.target_layer_name == "stage16_add"
+    assert models.target_feature_shape == (16, 16, 3)
+    assert models.backbone is not None
+    assert models.backbone.output_shape == (None, 16, 16, 3)
 
 
 @pytest.mark.parametrize("method", ["gradcam", "layercam"])
@@ -142,6 +168,7 @@ def test_scorecam_uses_white_baseline_with_original_weighting_and_aggregation():
         target_class=1,
         task_type="classification",
         batch_size=1,
+        score_space="probability_legacy",
     )
 
     score_differences = np.array([0.0, -0.25], dtype=np.float32)
@@ -156,3 +183,45 @@ def test_scorecam_uses_white_baseline_with_original_weighting_and_aggregation():
     expected = (expected - expected.min()) / (expected.max() - expected.min() + 1e-8)
 
     np.testing.assert_allclose(heatmap, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_scorecam_logit_scoring_differs_from_legacy_probability_scoring():
+    class ProbabilityModel:
+        def __call__(self, inputs, training=False):
+            means = np.asarray(inputs).mean(axis=(1, 2, 3))
+            return (0.15 + 0.7 * means[:, None]).astype(np.float32)
+
+    class FixedBackbone:
+        def __call__(self, inputs, training=False):
+            activation = np.array(
+                [
+                    [[1.0, 0.0], [0.0, 2.0]],
+                    [[1.0, 0.0], [0.0, 2.0]],
+                ],
+                dtype=np.float32,
+            )
+            return np.repeat(activation[None], len(inputs), axis=0)
+
+    image = np.ones((1, 2, 2, 3), dtype=np.float32)
+    image[:, :, 1, :] = 0.5
+    legacy = scorecam(
+        ProbabilityModel(),
+        FixedBackbone(),
+        image,
+        target_class=1,
+        task_type="classification",
+        batch_size=1,
+        score_space="probability_legacy",
+    )
+    logit = scorecam(
+        ProbabilityModel(),
+        FixedBackbone(),
+        image,
+        target_class=1,
+        task_type="classification",
+        batch_size=1,
+        score_space="logit",
+    )
+
+    assert not np.allclose(logit, legacy)
+    assert 0.0 <= logit.min() < logit.max() <= 1.0
