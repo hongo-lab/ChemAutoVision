@@ -7,6 +7,7 @@ import pytest
 import model_explanation.cam_random_baseline as random_baseline_module
 from model_explanation.cam_random_baseline import (
     RandomBaselineData,
+    build_random_baseline,
     load_random_baseline,
     save_random_baseline,
 )
@@ -72,6 +73,92 @@ def test_random_baseline_round_trip_and_trial_csv(tmp_path: Path):
         "random_deletion_auc",
         "random_insertion_auc",
     }
+
+
+def test_random_baseline_uses_batched_curve_endpoint_as_original_score(
+    tmp_path: Path, monkeypatch
+):
+    class BatchSensitiveModel:
+        def __call__(self, inputs, training=False):
+            array = np.asarray(inputs)
+            probabilities = array.mean(axis=(1, 2, 3))
+            if len(array) > 1:
+                probabilities = probabilities + 0.0005
+            return probabilities[:, None].astype(np.float32)
+
+    image = np.full((2, 2, 3), 64, dtype=np.uint8)
+    monkeypatch.setattr(random_baseline_module, "load_image_uint8", lambda path: image)
+
+    data = build_random_baseline(
+        BatchSensitiveModel(),
+        [tmp_path / "molecule.png"],
+        [1],
+        target_mode="positive",
+        steps=2,
+        repeats=2,
+        base_seed=42,
+        seed_context="test",
+        batch_size=32,
+    )
+
+    assert data.positive_probabilities[0] != pytest.approx(
+        data.original_target_scores[0]
+    )
+    assert np.allclose(data.deletion_scores[0, :, 0], data.original_target_scores[0])
+    assert np.allclose(data.insertion_scores[0, :, -1], data.original_target_scores[0])
+
+
+def test_random_baseline_rejects_large_single_vs_batch_probability_delta(
+    tmp_path: Path, monkeypatch
+):
+    class BatchSensitiveModel:
+        def __call__(self, inputs, training=False):
+            array = np.asarray(inputs)
+            probabilities = array.mean(axis=(1, 2, 3))
+            if len(array) > 1:
+                probabilities = probabilities + 0.002
+            return probabilities[:, None].astype(np.float32)
+
+    image = np.full((2, 2, 3), 64, dtype=np.uint8)
+    monkeypatch.setattr(random_baseline_module, "load_image_uint8", lambda path: image)
+
+    with pytest.raises(RuntimeError, match="differ by more than 0.001"):
+        build_random_baseline(
+            BatchSensitiveModel(),
+            [tmp_path / "molecule.png"],
+            [1],
+            target_mode="positive",
+            steps=2,
+            repeats=2,
+            base_seed=42,
+            seed_context="test",
+            batch_size=32,
+        )
+
+
+def test_random_baseline_rejects_predicted_class_flip_within_tolerance(
+    tmp_path: Path, monkeypatch
+):
+    class ThresholdSensitiveModel:
+        def __call__(self, inputs, training=False):
+            probability = 0.4996 if len(inputs) == 1 else 0.5004
+            return np.full((len(inputs), 1), probability, dtype=np.float32)
+
+    image = np.full((2, 2, 3), 64, dtype=np.uint8)
+    monkeypatch.setattr(random_baseline_module, "load_image_uint8", lambda path: image)
+
+    with pytest.raises(RuntimeError, match="resolve different predicted classes"):
+        build_random_baseline(
+            ThresholdSensitiveModel(),
+            [tmp_path / "molecule.png"],
+            [1],
+            target_mode="predicted",
+            steps=2,
+            repeats=2,
+            base_seed=42,
+            seed_context="test",
+            batch_size=32,
+        )
 
 
 def test_random_baseline_rejects_stale_metadata(tmp_path: Path):

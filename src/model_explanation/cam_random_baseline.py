@@ -21,6 +21,7 @@ from model_explanation.cam_io import load_image_uint8
 
 
 SCHEMA_VERSION = 1
+MAX_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.001
 
 
 @dataclass(frozen=True)
@@ -103,7 +104,13 @@ def build_random_baseline(
         )
         deletion = np.asarray(result["deletion_scores"], dtype=np.float32)
         insertion = np.asarray(result["insertion_scores"], dtype=np.float32)
-        original_score = probability if target_class == 1 else 1.0 - probability
+        # The model may differ slightly between single-image inference above and
+        # the batched inference used for each curve (for example, because cuDNN
+        # selects a different numerical kernel).  Faithfulness comparisons must
+        # use the endpoints actually present in the curves.  Validate that every
+        # repeat and both curve directions share those endpoints instead of
+        # comparing them with the separately computed selection probability.
+        original_score = float(deletion[0, 0])
         white_score = float(insertion[0, 0])
         if not (
             np.allclose(deletion[:, 0], original_score)
@@ -112,7 +119,29 @@ def build_random_baseline(
             and np.allclose(insertion[:, 0], white_score)
         ):
             raise RuntimeError(
-                f"random curve endpoints are inconsistent for {image_path}"
+                f"random curve endpoints disagree across repeats or directions "
+                f"for {image_path}"
+            )
+        batched_probability = (
+            original_score if target_class == 1 else 1.0 - original_score
+        )
+        probability_delta = abs(probability - batched_probability)
+        if (
+            target_mode == "predicted"
+            and int(batched_probability >= 0.5) != target_class
+        ):
+            raise RuntimeError(
+                "single-image and batched inference resolve different predicted "
+                f"classes for {image_path}: single_probability={probability:.9f}, "
+                f"batched_probability={batched_probability:.9f}"
+            )
+        if probability_delta > MAX_BATCH_ENDPOINT_PROBABILITY_DELTA:
+            raise RuntimeError(
+                "single-image and batched inference probabilities differ by more "
+                f"than {MAX_BATCH_ENDPOINT_PROBABILITY_DELTA:.3f} for {image_path}: "
+                f"single_probability={probability:.9f}, "
+                f"batched_probability={batched_probability:.9f}, "
+                f"absolute_delta={probability_delta:.9f}"
             )
 
         image_keys.append(image_key)
