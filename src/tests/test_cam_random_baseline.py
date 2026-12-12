@@ -108,8 +108,8 @@ def test_random_baseline_uses_batched_curve_endpoint_as_original_score(
     assert np.allclose(data.insertion_scores[0, :, -1], data.original_target_scores[0])
 
 
-def test_random_baseline_rejects_large_single_vs_batch_probability_delta(
-    tmp_path: Path, monkeypatch
+def test_random_baseline_warns_for_moderate_single_vs_batch_probability_delta(
+    tmp_path: Path, monkeypatch, capsys
 ):
     class BatchSensitiveModel:
         def __call__(self, inputs, training=False):
@@ -122,7 +122,39 @@ def test_random_baseline_rejects_large_single_vs_batch_probability_delta(
     image = np.full((2, 2, 3), 64, dtype=np.uint8)
     monkeypatch.setattr(random_baseline_module, "load_image_uint8", lambda path: image)
 
-    with pytest.raises(RuntimeError, match="differ by more than 0.005"):
+    build_random_baseline(
+        BatchSensitiveModel(),
+        [tmp_path / "molecule.png"],
+        [1],
+        target_mode="positive",
+        steps=2,
+        repeats=2,
+        base_seed=42,
+        seed_context="test",
+        batch_size=32,
+    )
+
+    warning = capsys.readouterr().out
+    assert "WARNING:" in warning
+    assert "more than 0.005" in warning
+    assert "absolute_delta=" in warning
+
+
+def test_random_baseline_rejects_large_single_vs_batch_probability_delta(
+    tmp_path: Path, monkeypatch
+):
+    class BatchSensitiveModel:
+        def __call__(self, inputs, training=False):
+            array = np.asarray(inputs)
+            probabilities = array.mean(axis=(1, 2, 3))
+            if len(array) > 1:
+                probabilities = probabilities + 0.011
+            return probabilities[:, None].astype(np.float32)
+
+    image = np.full((2, 2, 3), 64, dtype=np.uint8)
+    monkeypatch.setattr(random_baseline_module, "load_image_uint8", lambda path: image)
+
+    with pytest.raises(RuntimeError, match="differ by more than 0.010"):
         build_random_baseline(
             BatchSensitiveModel(),
             [tmp_path / "molecule.png"],

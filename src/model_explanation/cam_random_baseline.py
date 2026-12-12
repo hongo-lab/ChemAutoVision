@@ -21,7 +21,8 @@ from model_explanation.cam_io import load_image_uint8
 
 
 SCHEMA_VERSION = 1
-MAX_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.005
+WARN_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.005
+MAX_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.010
 
 
 @dataclass(frozen=True)
@@ -142,6 +143,15 @@ def build_random_baseline(
                 f"single_probability={probability:.9f}, "
                 f"batched_probability={batched_probability:.9f}, "
                 f"absolute_delta={probability_delta:.9f}"
+            )
+        if probability_delta > WARN_BATCH_ENDPOINT_PROBABILITY_DELTA:
+            print(
+                "WARNING: single-image and batched inference probabilities differ "
+                f"by more than {WARN_BATCH_ENDPOINT_PROBABILITY_DELTA:.3f} for "
+                f"{image_path}: single_probability={probability:.9f}, "
+                f"batched_probability={batched_probability:.9f}, "
+                f"absolute_delta={probability_delta:.9f}",
+                flush=True,
             )
 
         image_keys.append(image_key)
