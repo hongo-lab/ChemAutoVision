@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 from zipfile import BadZipFile
 
 import numpy as np
 import pandas as pd
+import tensorflow as tf
 
 from data.dataset_registry import dataset_name_for_task, target_column_for_task
 from model_explanation.cam_faithfulness import evaluate_faithfulness
@@ -86,6 +88,26 @@ def _require(args: argparse.Namespace, names: list[str]) -> None:
             f"--eval_type {args.eval_type} requires: "
             + ", ".join(f"--{name}" for name in missing)
         )
+
+
+def _require_tensorflow_gpu() -> list[object]:
+    """Fail instead of silently running faithfulness inference on the CPU."""
+    try:
+        gpus = tf.config.list_physical_devices("GPU")
+    except Exception as exc:
+        raise RuntimeError(
+            "TensorFlow could not initialize a CUDA GPU; refusing to run CAM "
+            "faithfulness evaluation on the CPU. "
+            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', 'not set')}"
+        ) from exc
+    if not gpus:
+        raise RuntimeError(
+            "No CUDA GPU is available to TensorFlow; refusing to run CAM "
+            "faithfulness evaluation on the CPU. "
+            f"TensorFlow built with CUDA={tf.test.is_built_with_cuda()}; "
+            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', 'not set')}"
+        )
+    return list(gpus)
 
 
 def _dataset_signature(image_paths: list[Path], ground_truths: list[object]) -> str:
@@ -197,6 +219,8 @@ def run_faithfulness(args: argparse.Namespace) -> None:
             "task_type",
         ],
     )
+    gpus = _require_tensorflow_gpu()
+    print(f"TensorFlow CUDA GPUs available: {gpus}", flush=True)
     if args.steps < 1:
         raise ValueError("--steps must be at least 1")
     if args.perturbation_batch_size < 1:

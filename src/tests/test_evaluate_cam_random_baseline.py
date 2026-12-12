@@ -3,11 +3,34 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+import evaluate_cam
 from evaluate_cam import (
     _dataset_signature,
     _path_content_sha256,
+    _require_tensorflow_gpu,
     _write_faithfulness_summary,
 )
+
+
+def test_faithfulness_gpu_check_rejects_cpu_fallback(monkeypatch):
+    monkeypatch.setattr(
+        evaluate_cam.tf.config, "list_physical_devices", lambda device_type: []
+    )
+    monkeypatch.setattr(evaluate_cam.tf.test, "is_built_with_cuda", lambda: True)
+
+    with pytest.raises(RuntimeError, match="refusing to run.*on the CPU"):
+        _require_tensorflow_gpu()
+
+
+def test_faithfulness_gpu_check_accepts_visible_gpu(monkeypatch):
+    gpu = object()
+    monkeypatch.setattr(
+        evaluate_cam.tf.config,
+        "list_physical_devices",
+        lambda device_type: [gpu] if device_type == "GPU" else [],
+    )
+
+    assert _require_tensorflow_gpu() == [gpu]
 
 
 def test_faithfulness_summary_uses_only_paired_evaluated_molecules(
