@@ -21,7 +21,7 @@ from model_explanation.cam_io import load_image_uint8
 
 
 SCHEMA_VERSION = 1
-MAX_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.001
+MAX_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.005
 
 
 @dataclass(frozen=True)

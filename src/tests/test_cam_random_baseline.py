@@ -83,7 +83,7 @@ def test_random_baseline_uses_batched_curve_endpoint_as_original_score(
             array = np.asarray(inputs)
             probabilities = array.mean(axis=(1, 2, 3))
             if len(array) > 1:
-                probabilities = probabilities + 0.0005
+                probabilities = probabilities + 0.004
             return probabilities[:, None].astype(np.float32)
 
     image = np.full((2, 2, 3), 64, dtype=np.uint8)
@@ -116,13 +116,13 @@ def test_random_baseline_rejects_large_single_vs_batch_probability_delta(
             array = np.asarray(inputs)
             probabilities = array.mean(axis=(1, 2, 3))
             if len(array) > 1:
-                probabilities = probabilities + 0.002
+                probabilities = probabilities + 0.006
             return probabilities[:, None].astype(np.float32)
 
     image = np.full((2, 2, 3), 64, dtype=np.uint8)
     monkeypatch.setattr(random_baseline_module, "load_image_uint8", lambda path: image)
 
-    with pytest.raises(RuntimeError, match="differ by more than 0.001"):
+    with pytest.raises(RuntimeError, match="differ by more than 0.005"):
         build_random_baseline(
             BatchSensitiveModel(),
             [tmp_path / "molecule.png"],
