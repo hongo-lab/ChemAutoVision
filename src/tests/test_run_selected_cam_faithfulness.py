@@ -7,6 +7,7 @@ from run_selected_cam_faithfulness import (
     build_faithfulness_jobs,
     command_for_job,
     jobs_for_model_shard,
+    parse_args,
 )
 
 
@@ -94,3 +95,9 @@ def test_command_enables_random_baseline_and_disables_mlflow():
     assert command[command.index("--subset") + 1] == "test"
     assert command[command.index("--split_seed") + 1] == "42"
     assert "--no_mlflow" in command
+
+
+def test_default_uses_single_image_perturbation_inference():
+    args = parse_args(["--shard-index", "0"])
+
+    assert args.perturbation_batch_size == 1
