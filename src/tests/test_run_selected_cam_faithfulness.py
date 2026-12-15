@@ -97,7 +97,7 @@ def test_command_enables_random_baseline_and_disables_mlflow():
     assert "--no_mlflow" in command
 
 
-def test_default_uses_single_image_perturbation_inference():
+def test_default_uses_batched_perturbation_inference():
     args = parse_args(["--shard-index", "0"])
 
-    assert args.perturbation_batch_size == 1
+    assert args.perturbation_batch_size == 32

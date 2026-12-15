@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -7,9 +8,19 @@ import evaluate_cam
 from evaluate_cam import (
     _dataset_signature,
     _path_content_sha256,
+    _positive_probabilities_from_target_scores,
     _require_tensorflow_gpu,
     _write_faithfulness_summary,
 )
+
+
+def test_batched_positive_probability_is_recovered_for_both_target_classes():
+    probabilities = _positive_probabilities_from_target_scores(
+        np.asarray([0.8, 0.7]),
+        np.asarray([1, 0]),
+    )
+
+    np.testing.assert_allclose(probabilities, [0.8, 0.3])
 
 
 def test_faithfulness_gpu_check_rejects_cpu_fallback(monkeypatch):

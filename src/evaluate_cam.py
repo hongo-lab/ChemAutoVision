@@ -169,6 +169,19 @@ def _bootstrap_mean_ci(
     return float(lower), float(upper)
 
 
+def _positive_probabilities_from_target_scores(
+    target_scores: np.ndarray, target_classes: np.ndarray
+) -> np.ndarray:
+    """Recover batched positive probabilities from stored target-class scores."""
+    scores = np.asarray(target_scores, dtype=float)
+    classes = np.asarray(target_classes)
+    if scores.shape != classes.shape:
+        raise ValueError("target scores and classes must have matching shapes")
+    if not np.isin(classes, (0, 1)).all():
+        raise ValueError("target classes must contain only 0 or 1")
+    return np.where(classes == 1, scores, 1.0 - scores)
+
+
 def _write_faithfulness_summary(
     results: pd.DataFrame,
     output_path: Path,
@@ -477,6 +490,14 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         results["target_class"] = random_data.target_classes
         results["original_target_score"] = random_data.original_target_scores
         results["white_target_score"] = random_data.white_target_scores
+        batched_positive_probability = _positive_probabilities_from_target_scores(
+            random_data.original_target_scores,
+            random_data.target_classes,
+        )
+        results["batched_positive_probability"] = batched_positive_probability
+        results["batch_probability_delta"] = np.abs(
+            random_data.positive_probabilities - batched_positive_probability
+        )
         results["random_deletion_auc_mean"] = random_deletion_mean
         results["random_deletion_auc_std"] = random_data.deletion_auc.std(
             axis=1, ddof=ddof

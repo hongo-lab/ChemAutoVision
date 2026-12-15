@@ -106,7 +106,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--random-repeats", type=int, default=10)
     parser.add_argument("--random-seed", type=int, default=42)
     parser.add_argument("--bootstrap-repeats", type=int, default=2000)
-    parser.add_argument("--perturbation-batch-size", type=int, default=1)
+    parser.add_argument("--perturbation-batch-size", type=int, default=32)
     parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "data")
     parser.add_argument("--cam-dir", type=Path, default=REPO_ROOT / "results" / "cam")
     parser.add_argument(
