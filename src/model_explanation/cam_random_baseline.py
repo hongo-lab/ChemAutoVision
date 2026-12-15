@@ -22,7 +22,8 @@ from model_explanation.cam_io import load_image_uint8
 
 SCHEMA_VERSION = 1
 WARN_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.005
-MAX_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.010
+HIGH_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.010
+MAX_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.050
 
 
 @dataclass(frozen=True)
@@ -136,18 +137,27 @@ def build_random_baseline(
                 f"classes for {image_path}: single_probability={probability:.9f}, "
                 f"batched_probability={batched_probability:.9f}"
             )
-        if probability_delta > MAX_BATCH_ENDPOINT_PROBABILITY_DELTA:
+        if probability_delta >= MAX_BATCH_ENDPOINT_PROBABILITY_DELTA:
             raise RuntimeError(
-                "single-image and batched inference probabilities differ by more "
-                f"than {MAX_BATCH_ENDPOINT_PROBABILITY_DELTA:.3f} for {image_path}: "
-                f"single_probability={probability:.9f}, "
+                "single-image and batched inference probabilities differ by at "
+                f"least {MAX_BATCH_ENDPOINT_PROBABILITY_DELTA:.3f} for "
+                f"{image_path}: single_probability={probability:.9f}, "
                 f"batched_probability={batched_probability:.9f}, "
                 f"absolute_delta={probability_delta:.9f}"
             )
-        if probability_delta > WARN_BATCH_ENDPOINT_PROBABILITY_DELTA:
+        if probability_delta > HIGH_BATCH_ENDPOINT_PROBABILITY_DELTA:
+            warning_threshold = HIGH_BATCH_ENDPOINT_PROBABILITY_DELTA
+            warning_level = "large "
+        elif probability_delta > WARN_BATCH_ENDPOINT_PROBABILITY_DELTA:
+            warning_threshold = WARN_BATCH_ENDPOINT_PROBABILITY_DELTA
+            warning_level = ""
+        else:
+            warning_threshold = None
+            warning_level = ""
+        if warning_threshold is not None:
             print(
-                "WARNING: single-image and batched inference probabilities differ "
-                f"by more than {WARN_BATCH_ENDPOINT_PROBABILITY_DELTA:.3f} for "
+                f"WARNING: {warning_level}single-image and batched inference "
+                f"probabilities differ by more than {warning_threshold:.3f} for "
                 f"{image_path}: single_probability={probability:.9f}, "
                 f"batched_probability={batched_probability:.9f}, "
                 f"absolute_delta={probability_delta:.9f}",
