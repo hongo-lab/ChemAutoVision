@@ -49,6 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model_path", default=None)
     parser.add_argument("--model_family", choices=["autokeras", "keras"])
     parser.add_argument("--task_type", choices=["classification", "regression"])
+    parser.add_argument("--training_seed", type=int, default=None)
     parser.add_argument(
         "--target_class",
         choices=["positive", "negative", "predicted", "ground_truth"],
@@ -323,6 +324,7 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         )
         random_metadata: dict[str, object] = {
             "source_run_id": args.source_run_id,
+            "training_seed": args.training_seed,
             "model_path": str(Path(args.model_path).resolve()),
             "model_content_sha256": _path_content_sha256(Path(args.model_path)),
             "model_family": args.model_family,

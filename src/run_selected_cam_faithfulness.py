@@ -62,6 +62,8 @@ def command_for_job(job: CamJob, args: argparse.Namespace) -> list[str]:
         "autokeras",
         "--task_type",
         job.task_type,
+        "--training_seed",
+        str(job.training_seed),
         "--cam_method",
         job.method,
         "--target_class",

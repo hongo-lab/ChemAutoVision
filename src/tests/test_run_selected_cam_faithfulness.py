@@ -94,6 +94,7 @@ def test_command_enables_random_baseline_and_disables_mlflow():
     assert command[command.index("--random_seed") + 1] == "42"
     assert command[command.index("--subset") + 1] == "test"
     assert command[command.index("--split_seed") + 1] == "42"
+    assert command[command.index("--training_seed") + 1] == str(job.training_seed)
     assert "--no_mlflow" in command
 
 
