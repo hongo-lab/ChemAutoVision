@@ -196,6 +196,31 @@ contents, so replacing either invalidates the cache. Cache files are published
 atomically with metadata written last; incomplete or stale caches are discarded
 and recomputed automatically.
 
+Plot the saved test-set curves as one three-panel figure per dataset. Curves
+recorded as no-signal remain excluded:
+
+```bash
+python src/plot_cam_faithfulness_curves.py \
+  --target-class positive \
+  --output-dir results/cam/faithfulness_plots
+```
+
+The panels are ordered GradCAM, LayerCAM, and ScoreCAM. Use
+`--target-class predicted` for predicted-class explanations, or `--datasets`
+followed by dataset names to generate only selected figures. Solid lines show
+CAM-ordered deletion/insertion curves, and dashed lines show the corresponding
+repeated random-order baselines for the same evaluated molecules.
+
+The default command creates both output views under the output directory:
+
+- `by_model/{dataset}/`: one figure for every split and training seed. Bands
+  show molecule-level SD within that model.
+- `by_split/{dataset}/`: one figure for every split. Each model is summarized
+  first, then seeds 10, 42, and 99 are averaged with equal model weight. Faint
+  lines show individual seed means and bands show between-seed SD.
+
+Use `--view by_model` or `--view by_split` to generate only one view.
+
 Generate strict Chemprop per-atom features after all requested heatmaps exist:
 
 ```bash
