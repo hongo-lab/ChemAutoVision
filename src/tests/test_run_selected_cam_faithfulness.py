@@ -102,3 +102,5 @@ def test_default_uses_batched_perturbation_inference():
     args = parse_args(["--shard-index", "0"])
 
     assert args.perturbation_batch_size == 32
+    assert args.steps is None
+    assert args.ratios[:7] == [0.0, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2]

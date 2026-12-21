@@ -6,12 +6,21 @@ import pytest
 
 import evaluate_cam
 from evaluate_cam import (
+    _binary_prediction_outcome,
     _dataset_signature,
     _path_content_sha256,
     _positive_probabilities_from_target_scores,
     _require_tensorflow_gpu,
     _write_faithfulness_summary,
 )
+
+
+@pytest.mark.parametrize(
+    ("probability", "truth", "expected"),
+    [(0.8, 1, "TP"), (0.8, 0, "FP"), (0.2, 1, "FN"), (0.2, 0, "TN")],
+)
+def test_binary_prediction_outcome(probability, truth, expected):
+    assert _binary_prediction_outcome(probability, truth) == expected
 
 
 def test_batched_positive_probability_is_recovered_for_both_target_classes():

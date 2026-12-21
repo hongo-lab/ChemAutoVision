@@ -1,319 +1,297 @@
-"""Deletion and insertion faithfulness metrics for CAM heatmaps."""
+"""Foreground-only deletion and insertion faithfulness metrics."""
 
 from __future__ import annotations
 
 import hashlib
-
 import numpy as np
 
-from model_explanation.cam_generation import binary_target_score, validate_heatmap
+from model_explanation.cam_generation import validate_heatmap
 
 
-def pixel_order_from_heatmap(heatmap: np.ndarray) -> np.ndarray:
-    heatmap = validate_heatmap(heatmap, reject_constant=False)
-    return np.argsort(-heatmap.reshape(-1), kind="stable")
+DEFAULT_FOREGROUND_RATIOS = np.asarray(
+    [0, .01, .02, .05, .10, .15, .20, .30, .40, .50, .60, .70, .80, .90, 1],
+    dtype=np.float64,
+)
+PERTURBATION_DOMAIN = "foreground"
+FOREGROUND_POLICY = "rgb_differs_from_white_255"
 
 
-def derive_repeat_seed(
-    base_seed: int,
-    image_key: str,
-    repeat_index: int,
-    *,
-    context: str = "",
-) -> int:
-    if repeat_index < 0:
-        raise ValueError("repeat_index must be non-negative")
-    payload = f"{base_seed}:{context}:{image_key}:{repeat_index}".encode("utf-8")
-    return int.from_bytes(hashlib.sha256(payload).digest()[:8], "little")
+class NoForegroundError(ValueError):
+    """The image contains no pixel that differs from white."""
 
 
-def random_pixel_order(image_shape: tuple[int, int], *, seed: int) -> np.ndarray:
-    if len(image_shape) != 2 or any(size < 1 for size in image_shape):
-        raise ValueError(f"image_shape must contain two positive sizes: {image_shape}")
-    return np.random.default_rng(seed).permutation(int(np.prod(image_shape)))
+def resolve_ratio_grid(*, steps=None, ratios=None) -> np.ndarray:
+    if steps is not None and ratios is not None:
+        raise ValueError("specify either steps or ratios, not both")
+    if ratios is None:
+        if steps is None:
+            return DEFAULT_FOREGROUND_RATIOS.copy()
+        if steps < 1:
+            raise ValueError("steps must be at least 1")
+        return np.linspace(0.0, 1.0, steps + 1)
+    values = np.asarray(ratios, dtype=np.float64)
+    if values.ndim != 1 or len(values) < 2:
+        raise ValueError("ratios must be one-dimensional with at least 2 values")
+    if not np.isfinite(values).all():
+        raise ValueError("ratios must contain only finite values")
+    if values[0] != 0 or values[-1] != 1:
+        raise ValueError("ratios must start at 0 and end at 1")
+    if np.any(np.diff(values) <= 0) or np.any((values < 0) | (values > 1)):
+        raise ValueError("ratios must be strictly increasing within [0, 1]")
+    return values.copy()
 
 
-def _mask_from_order(
-    order: np.ndarray, image_shape: tuple[int, int], ratio: float
-) -> np.ndarray:
-    if not 0.0 <= ratio <= 1.0:
-        raise ValueError(f"ratio must be in [0, 1], got {ratio}")
-    order = _validate_pixel_order(order, image_shape)
-    return _mask_from_validated_order(order, image_shape, ratio)
+def foreground_pixel_indices(image: np.ndarray) -> np.ndarray:
+    image = np.asarray(image)
+    if image.ndim != 3 or image.shape[2] < 1:
+        raise ValueError(f"image must have shape (height, width, channels), got {image.shape}")
+    return np.flatnonzero(np.any(image != 255, axis=2)).astype(np.intp, copy=False)
 
 
-def _validate_pixel_order(
-    order: np.ndarray, image_shape: tuple[int, int]
-) -> np.ndarray:
-    order = np.asarray(order)
+def _validate_indices(indices, image_shape) -> np.ndarray:
+    values = np.asarray(indices)
     size = int(np.prod(image_shape))
-    if order.shape != (size,):
-        raise ValueError(f"order must have shape ({size},), got {order.shape}")
-    if not np.issubdtype(order.dtype, np.integer):
-        raise ValueError("order must contain integer pixel indices")
-    if size and (int(order.min()) < 0 or int(order.max()) >= size):
-        raise ValueError("order contains an out-of-range pixel index")
-    counts = np.bincount(order.astype(np.intp, copy=False), minlength=size)
-    if not np.all(counts == 1):
-        raise ValueError("order must be a permutation of all pixel indices")
+    if values.ndim != 1 or not np.issubdtype(values.dtype, np.integer):
+        raise ValueError("pixel indices must be a one-dimensional integer array")
+    values = values.astype(np.intp, copy=False)
+    if len(values) and (values.min() < 0 or values.max() >= size):
+        raise ValueError("pixel indices contain an out-of-range value")
+    if len(np.unique(values)) != len(values):
+        raise ValueError("pixel indices must be unique")
+    return values
+
+
+def _validate_pixel_order(order, image_shape, eligible_indices=None) -> np.ndarray:
+    order = _validate_indices(order, image_shape)
+    expected = (np.arange(int(np.prod(image_shape)), dtype=np.intp)
+                if eligible_indices is None else _validate_indices(eligible_indices, image_shape))
+    if len(order) != len(expected) or not np.array_equal(np.sort(order), np.sort(expected)):
+        raise ValueError("order must be a permutation of the eligible pixel indices")
     return order
 
 
-def _mask_from_validated_order(
-    order: np.ndarray, image_shape: tuple[int, int], ratio: float
-) -> np.ndarray:
-    size = int(np.prod(image_shape))
-    count = int(round(size * ratio))
-    mask = np.zeros(size, dtype=bool)
+def pixel_order_from_heatmap(heatmap, *, eligible_indices=None, tie_seed=0) -> np.ndarray:
+    heatmap = validate_heatmap(heatmap, reject_constant=False)
+    eligible = (np.arange(heatmap.size, dtype=np.intp) if eligible_indices is None
+                else _validate_indices(eligible_indices, heatmap.shape))
+    if not len(eligible):
+        return eligible
+    scores = heatmap.reshape(-1)[eligible]
+    tie_keys = np.random.default_rng(tie_seed).permutation(len(eligible))
+    return eligible[np.lexsort((tie_keys, -scores))]
+
+
+def derive_repeat_seed(base_seed, image_key, repeat_index, *, context="") -> int:
+    if repeat_index < 0:
+        raise ValueError("repeat_index must be non-negative")
+    payload = f"{base_seed}:{context}:{image_key}:{repeat_index}".encode()
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8], "little")
+
+
+def random_pixel_order(image_shape, *, seed, eligible_indices=None) -> np.ndarray:
+    if len(image_shape) != 2 or any(size < 1 for size in image_shape):
+        raise ValueError(f"image_shape must contain two positive sizes: {image_shape}")
+    eligible = (np.arange(int(np.prod(image_shape)), dtype=np.intp)
+                if eligible_indices is None else _validate_indices(eligible_indices, image_shape))
+    return np.random.default_rng(seed).permutation(eligible)
+
+
+def _mask_from_validated_order(order, image_shape, ratio) -> np.ndarray:
+    if not 0 <= ratio <= 1:
+        raise ValueError(f"ratio must be in [0, 1], got {ratio}")
+    mask = np.zeros(int(np.prod(image_shape)), dtype=bool)
+    count = int(round(len(order) * ratio))
     if count:
         mask[order[:count]] = True
     return mask.reshape(image_shape)
 
 
-def _top_n_mask(heatmap: np.ndarray, ratio: float) -> np.ndarray:
+def _mask_from_order(order, image_shape, ratio) -> np.ndarray:
+    return _mask_from_validated_order(
+        _validate_pixel_order(order, image_shape), image_shape, ratio
+    )
+
+
+def _top_n_mask(heatmap, ratio) -> np.ndarray:
     heatmap = validate_heatmap(heatmap, reject_constant=False)
     return _mask_from_order(pixel_order_from_heatmap(heatmap), heatmap.shape, ratio)
 
 
-def mask_top_ratio_from_order(
-    image: np.ndarray, order: np.ndarray, ratio: float
-) -> np.ndarray:
+def mask_top_ratio_from_order(image, order, ratio) -> np.ndarray:
     masked = image.copy()
-    masked[_mask_from_order(order, image.shape[:2], ratio)] = 255
+    order = _validate_indices(order, image.shape[:2])
+    masked[_mask_from_validated_order(order, image.shape[:2], ratio)] = 255
     return masked
 
 
-def reveal_top_ratio_from_order(
-    image: np.ndarray, order: np.ndarray, ratio: float
-) -> np.ndarray:
+def reveal_top_ratio_from_order(image, order, ratio) -> np.ndarray:
     revealed = np.full_like(image, 255)
-    mask = _mask_from_order(order, image.shape[:2], ratio)
+    order = _validate_indices(order, image.shape[:2])
+    mask = _mask_from_validated_order(order, image.shape[:2], ratio)
     revealed[mask] = image[mask]
     return revealed
 
 
-def mask_top_ratio(image: np.ndarray, heatmap: np.ndarray, ratio: float) -> np.ndarray:
+def mask_top_ratio(image, heatmap, ratio) -> np.ndarray:
     heatmap = validate_heatmap(heatmap, image.shape[:2])
-    return mask_top_ratio_from_order(image, pixel_order_from_heatmap(heatmap), ratio)
+    eligible = foreground_pixel_indices(image)
+    return mask_top_ratio_from_order(
+        image, pixel_order_from_heatmap(heatmap, eligible_indices=eligible), ratio
+    )
 
 
-def reveal_top_ratio(
-    image: np.ndarray, heatmap: np.ndarray, ratio: float
-) -> np.ndarray:
+def reveal_top_ratio(image, heatmap, ratio) -> np.ndarray:
     heatmap = validate_heatmap(heatmap, image.shape[:2])
-    return reveal_top_ratio_from_order(image, pixel_order_from_heatmap(heatmap), ratio)
+    eligible = foreground_pixel_indices(image)
+    return reveal_top_ratio_from_order(
+        image, pixel_order_from_heatmap(heatmap, eligible_indices=eligible), ratio
+    )
 
 
-def _predict(
-    model, image: np.ndarray, task_type: str, target_class: int | None
-) -> float:
-    inputs = image.astype(np.float32)[None] / 255.0
-    predictions = model(inputs, training=False)
-    if task_type == "regression":
-        return float(np.asarray(predictions).reshape(-1)[0])
-    if target_class is None:
-        raise ValueError("classification faithfulness requires target_class")
-    return binary_target_score(predictions, target_class)
-
-
-def _predict_batch(
-    model,
-    images: list[np.ndarray],
-    task_type: str,
-    target_class: int | None,
-    batch_size: int,
-) -> np.ndarray:
+def _predict_batch(model, images, task_type, target_class, batch_size) -> np.ndarray:
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
-    values: list[np.ndarray] = []
+    values = []
     for start in range(0, len(images), batch_size):
-        inputs = np.stack(images[start : start + batch_size]).astype(np.float32) / 255.0
+        inputs = np.stack(images[start:start + batch_size]).astype(np.float32) / 255
         predictions = np.asarray(model(inputs, training=False)).reshape(-1)
         if task_type == "regression":
             scores = predictions
         else:
             if target_class is None:
                 raise ValueError("classification faithfulness requires target_class")
-            scores = predictions if target_class == 1 else 1.0 - predictions
+            scores = predictions if target_class == 1 else 1 - predictions
         values.append(np.asarray(scores, dtype=np.float32))
-    return np.concatenate(values) if values else np.empty(0, dtype=np.float32)
+    return np.concatenate(values)
 
 
 def _compute_curve_from_order(
-    model,
-    image: np.ndarray,
-    order: np.ndarray,
-    *,
-    mode: str,
-    steps: int,
-    task_type: str,
-    target_class: int | None,
-    batch_size: int,
-    validate_order: bool = True,
-) -> tuple[np.ndarray, np.ndarray]:
-    if steps < 1:
-        raise ValueError("steps must be at least 1")
+    model, image, order, *, mode, ratios, task_type, target_class, batch_size,
+    eligible_indices=None, validate_order=True,
+):
     if mode not in {"deletion", "insertion"}:
         raise ValueError(f"unsupported curve mode: {mode}")
-    ratios = np.linspace(0.0, 1.0, steps + 1)
+    ratios = resolve_ratio_grid(ratios=ratios)
     if validate_order:
-        order = _validate_pixel_order(order, image.shape[:2])
-    images: list[np.ndarray] = []
+        order = _validate_pixel_order(order, image.shape[:2], eligible_indices)
+    images = []
     for ratio in ratios:
         mask = _mask_from_validated_order(order, image.shape[:2], float(ratio))
+        perturbed = image.copy() if mode == "deletion" else np.full_like(image, 255)
         if mode == "deletion":
-            perturbed = image.copy()
             perturbed[mask] = 255
         else:
-            perturbed = np.full_like(image, 255)
             perturbed[mask] = image[mask]
         images.append(perturbed)
-    scores = _predict_batch(model, images, task_type, target_class, batch_size)
-    return ratios, scores
+    start = image if mode == "deletion" else np.full_like(image, 255)
+    end = np.full_like(image, 255) if mode == "deletion" else image
+    if not np.array_equal(images[0], start) or not np.array_equal(images[-1], end):
+        raise RuntimeError(f"{mode} curve endpoint invariant failed")
+    return ratios, _predict_batch(model, images, task_type, target_class, batch_size)
 
 
-def compute_deletion_curve(
-    model,
-    image: np.ndarray,
-    heatmap: np.ndarray,
-    *,
-    steps: int = 10,
-    task_type: str = "classification",
-    target_class: int | None = None,
-    batch_size: int = 1,
-) -> tuple[np.ndarray, np.ndarray]:
-    heatmap = validate_heatmap(heatmap, image.shape[:2])
-    return _compute_curve_from_order(
-        model,
-        image,
-        pixel_order_from_heatmap(heatmap),
-        mode="deletion",
-        steps=steps,
-        task_type=task_type,
-        target_class=target_class,
-        batch_size=batch_size,
+def _cam_order(image, heatmap, tie_seed):
+    eligible = foreground_pixel_indices(image)
+    if not len(eligible):
+        raise NoForegroundError("image contains no pixels differing from white_255")
+    return eligible, pixel_order_from_heatmap(
+        heatmap, eligible_indices=eligible, tie_seed=tie_seed
     )
 
 
-def compute_insertion_curve(
-    model,
-    image: np.ndarray,
-    heatmap: np.ndarray,
-    *,
-    steps: int = 10,
-    task_type: str = "classification",
-    target_class: int | None = None,
-    batch_size: int = 1,
-) -> tuple[np.ndarray, np.ndarray]:
+def _compute_cam_curve(model, image, heatmap, *, mode, steps, ratios, task_type,
+                       target_class, batch_size, tie_seed):
     heatmap = validate_heatmap(heatmap, image.shape[:2])
+    grid = resolve_ratio_grid(steps=steps, ratios=ratios)
+    eligible, order = _cam_order(image, heatmap, tie_seed)
     return _compute_curve_from_order(
-        model,
-        image,
-        pixel_order_from_heatmap(heatmap),
-        mode="insertion",
-        steps=steps,
-        task_type=task_type,
-        target_class=target_class,
-        batch_size=batch_size,
+        model, image, order, mode=mode, ratios=grid, task_type=task_type,
+        target_class=target_class, batch_size=batch_size, eligible_indices=eligible,
     )
 
 
-def auc_from_curve(ratios: np.ndarray, scores: np.ndarray) -> float:
+def compute_deletion_curve(model, image, heatmap, *, steps=None, ratios=None,
+                           task_type="classification", target_class=None,
+                           batch_size=1, tie_seed=0):
+    return _compute_cam_curve(
+        model, image, heatmap, mode="deletion", steps=steps, ratios=ratios,
+        task_type=task_type, target_class=target_class, batch_size=batch_size,
+        tie_seed=tie_seed,
+    )
+
+
+def compute_insertion_curve(model, image, heatmap, *, steps=None, ratios=None,
+                            task_type="classification", target_class=None,
+                            batch_size=1, tie_seed=0):
+    return _compute_cam_curve(
+        model, image, heatmap, mode="insertion", steps=steps, ratios=ratios,
+        task_type=task_type, target_class=target_class, batch_size=batch_size,
+        tie_seed=tie_seed,
+    )
+
+
+def auc_from_curve(ratios, scores) -> float:
     return float(np.trapz(scores, ratios))
 
 
-def evaluate_faithfulness(
-    model,
-    image: np.ndarray,
-    heatmap: np.ndarray,
-    *,
-    steps: int = 10,
-    task_type: str = "classification",
-    target_class: int | None = None,
-    batch_size: int = 1,
-) -> dict[str, object]:
-    deletion_x, deletion_y = compute_deletion_curve(
-        model,
-        image,
-        heatmap,
-        steps=steps,
-        task_type=task_type,
-        target_class=target_class,
-        batch_size=batch_size,
+def evaluate_faithfulness(model, image, heatmap, *, steps=None, ratios=None,
+                          task_type="classification", target_class=None,
+                          batch_size=1, tie_seed=0):
+    eligible = foreground_pixel_indices(image)
+    if not len(eligible):
+        raise NoForegroundError("image contains no pixels differing from white_255")
+    heatmap = validate_heatmap(heatmap, image.shape[:2])
+    grid = resolve_ratio_grid(steps=steps, ratios=ratios)
+    order = pixel_order_from_heatmap(
+        heatmap, eligible_indices=eligible, tie_seed=tie_seed
     )
-    insertion_x, insertion_y = compute_insertion_curve(
-        model,
-        image,
-        heatmap,
-        steps=steps,
-        task_type=task_type,
-        target_class=target_class,
-        batch_size=batch_size,
+    kwargs = dict(ratios=grid, task_type=task_type, target_class=target_class,
+                  batch_size=batch_size, eligible_indices=eligible)
+    deletion_x, deletion_y = _compute_curve_from_order(
+        model, image, order, mode="deletion", **kwargs
+    )
+    insertion_x, insertion_y = _compute_curve_from_order(
+        model, image, order, mode="insertion", **kwargs
     )
     return {
         "deletion_auc": auc_from_curve(deletion_x, deletion_y),
         "insertion_auc": auc_from_curve(insertion_x, insertion_y),
         "target_class": target_class,
-        "deletion_ks": deletion_x,
-        "deletion_scores": deletion_y,
-        "insertion_ks": insertion_x,
-        "insertion_scores": insertion_y,
+        "deletion_ks": deletion_x, "deletion_scores": deletion_y,
+        "insertion_ks": insertion_x, "insertion_scores": insertion_y,
+        "n_foreground": len(eligible),
+        "perturbed_pixel_counts": np.rint(grid * len(eligible)).astype(np.int64),
     }
 
 
-def evaluate_random_baseline(
-    model,
-    image: np.ndarray,
-    *,
-    repeat_seeds: list[int] | np.ndarray,
-    steps: int = 10,
-    target_class: int,
-    batch_size: int = 32,
-) -> dict[str, np.ndarray]:
+def evaluate_random_baseline(model, image, *, repeat_seeds, steps=None, ratios=None,
+                             target_class, batch_size=32):
     seeds = np.asarray(repeat_seeds, dtype=np.uint64)
     if seeds.ndim != 1 or not len(seeds):
         raise ValueError("repeat_seeds must be a non-empty one-dimensional sequence")
-    deletion_scores: list[np.ndarray] = []
-    insertion_scores: list[np.ndarray] = []
-    ratios = np.linspace(0.0, 1.0, steps + 1)
+    grid = resolve_ratio_grid(steps=steps, ratios=ratios)
+    eligible = foreground_pixel_indices(image)
+    deletion_scores, insertion_scores = [], []
     for seed in seeds:
-        order = random_pixel_order(image.shape[:2], seed=int(seed))
-        order = _validate_pixel_order(order, image.shape[:2])
-        deletion_x, deletion_y = _compute_curve_from_order(
-            model,
-            image,
-            order,
-            mode="deletion",
-            steps=steps,
-            task_type="classification",
-            target_class=target_class,
-            batch_size=batch_size,
-            validate_order=False,
+        order = random_pixel_order(
+            image.shape[:2], seed=int(seed), eligible_indices=eligible
         )
-        insertion_x, insertion_y = _compute_curve_from_order(
-            model,
-            image,
-            order,
-            mode="insertion",
-            steps=steps,
-            task_type="classification",
-            target_class=target_class,
-            batch_size=batch_size,
-            validate_order=False,
-        )
-        if not np.array_equal(deletion_x, ratios) or not np.array_equal(
-            insertion_x, ratios
-        ):
-            raise RuntimeError("random faithfulness ratios are inconsistent")
-        deletion_scores.append(deletion_y)
-        insertion_scores.append(insertion_y)
-    deletion = np.stack(deletion_scores)
-    insertion = np.stack(insertion_scores)
+        order = _validate_pixel_order(order, image.shape[:2], eligible)
+        common = dict(ratios=grid, task_type="classification",
+                      target_class=target_class, batch_size=batch_size,
+                      validate_order=False)
+        deletion_scores.append(_compute_curve_from_order(
+            model, image, order, mode="deletion", **common
+        )[1])
+        insertion_scores.append(_compute_curve_from_order(
+            model, image, order, mode="insertion", **common
+        )[1])
+    deletion, insertion = np.stack(deletion_scores), np.stack(insertion_scores)
     return {
-        "ratios": ratios,
-        "repeat_seeds": seeds,
-        "deletion_scores": deletion,
-        "insertion_scores": insertion,
-        "deletion_auc": np.trapz(deletion, ratios, axis=1),
-        "insertion_auc": np.trapz(insertion, ratios, axis=1),
+        "ratios": grid, "repeat_seeds": seeds,
+        "deletion_scores": deletion, "insertion_scores": insertion,
+        "deletion_auc": np.trapz(deletion, grid, axis=1),
+        "insertion_auc": np.trapz(insertion, grid, axis=1),
+        "n_foreground": np.asarray(len(eligible), dtype=np.int64),
+        "perturbed_pixel_counts": np.rint(grid * len(eligible)).astype(np.int64),
     }

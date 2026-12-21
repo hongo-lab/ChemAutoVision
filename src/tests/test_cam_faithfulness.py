@@ -3,11 +3,16 @@ import pytest
 
 import model_explanation.cam_faithfulness as faithfulness_module
 from model_explanation.cam_faithfulness import (
+    DEFAULT_FOREGROUND_RATIOS,
+    NoForegroundError,
     _top_n_mask,
     derive_repeat_seed,
     evaluate_faithfulness,
     evaluate_random_baseline,
+    foreground_pixel_indices,
+    mask_top_ratio,
     random_pixel_order,
+    reveal_top_ratio,
 )
 
 
@@ -93,10 +98,10 @@ def test_random_order_is_validated_once_per_repeat(monkeypatch):
     real_validate = faithfulness_module._validate_pixel_order
     validation_calls = 0
 
-    def count_validation(order, image_shape):
+    def count_validation(order, image_shape, eligible_indices=None):
         nonlocal validation_calls
         validation_calls += 1
-        return real_validate(order, image_shape)
+        return real_validate(order, image_shape, eligible_indices)
 
     monkeypatch.setattr(faithfulness_module, "_validate_pixel_order", count_validation)
 
@@ -110,3 +115,67 @@ def test_random_order_is_validated_once_per_repeat(monkeypatch):
     )
 
     assert validation_calls == 2
+
+
+def test_foreground_is_exactly_every_pixel_differing_from_white():
+    image = np.full((3, 4, 3), 255, dtype=np.uint8)
+    image[0, 1] = [254, 255, 255]
+    image[2, 3] = [0, 0, 0]
+    assert np.array_equal(foreground_pixel_indices(image), [1, 11])
+
+
+def test_foreground_denominator_and_endpoints_are_exact():
+    image = np.full((3, 4, 3), 255, dtype=np.uint8)
+    image[0, 0] = 0
+    image[1, 1] = 32
+    image[2, 2] = 64
+    heatmap = np.arange(12, dtype=np.float32).reshape(3, 4) / 11
+    result = evaluate_faithfulness(
+        MeanModel(), image, heatmap, ratios=[0, 1 / 3, 2 / 3, 1],
+        target_class=1,
+    )
+    assert result["n_foreground"] == 3
+    assert np.array_equal(result["perturbed_pixel_counts"], [0, 1, 2, 3])
+    assert np.array_equal(mask_top_ratio(image, heatmap, 1), np.full_like(image, 255))
+    assert np.array_equal(reveal_top_ratio(image, heatmap, 1), image)
+
+
+def test_background_pixels_are_never_selected_at_partial_ratio():
+    image = np.full((2, 3, 3), 255, dtype=np.uint8)
+    image[0, 0] = 0
+    image[1, 2] = 64
+    heatmap = np.asarray([[1, .99, .98], [.97, .96, .01]], dtype=np.float32)
+    masked = mask_top_ratio(image, heatmap, 0.5)
+    assert np.array_equal(masked[0, 1], [255, 255, 255])
+    assert np.array_equal(masked[0, 0], [255, 255, 255])
+    assert np.array_equal(masked[1, 2], [64, 64, 64])
+
+
+def test_default_grid_is_denser_in_first_twenty_percent():
+    result = evaluate_faithfulness(
+        ConstantModel(0.5), np.zeros((2, 2, 3), dtype=np.uint8),
+        np.asarray([[0, .3], [.6, 1]], dtype=np.float32), target_class=1,
+    )
+    assert np.array_equal(result["deletion_ks"], DEFAULT_FOREGROUND_RATIOS)
+
+
+def test_all_white_image_has_explicit_no_foreground_error():
+    with pytest.raises(NoForegroundError, match="no pixels"):
+        evaluate_faithfulness(
+            ConstantModel(0.5), np.full((2, 2, 3), 255, dtype=np.uint8),
+            np.asarray([[0, .3], [.6, 1]], dtype=np.float32), target_class=1,
+        )
+
+
+def test_random_uses_same_foreground_and_is_seed_deterministic():
+    image = np.full((3, 3, 3), 255, dtype=np.uint8)
+    image[0, 0] = 0
+    image[2, 2] = 64
+    first = evaluate_random_baseline(
+        MeanModel(), image, repeat_seeds=[123], ratios=[0, .5, 1], target_class=1
+    )
+    second = evaluate_random_baseline(
+        MeanModel(), image, repeat_seeds=[123], ratios=[0, .5, 1], target_class=1
+    )
+    assert int(first["n_foreground"]) == 2
+    assert np.array_equal(first["deletion_scores"], second["deletion_scores"])

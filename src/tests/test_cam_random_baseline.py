@@ -39,6 +39,7 @@ def _baseline_data() -> RandomBaselineData:
         ),
         deletion_auc=np.asarray([[0.625, 0.675], [0.4, 0.425]], dtype=np.float32),
         insertion_auc=np.asarray([[0.625, 0.675], [0.4, 0.425]], dtype=np.float32),
+        foreground_pixel_counts=np.asarray([4, 4], dtype=np.int64),
     )
 
 
@@ -63,6 +64,7 @@ def test_random_baseline_round_trip_and_trial_csv(tmp_path: Path):
 
     assert np.array_equal(loaded.repeat_seeds, [[11, 12], [21, 22]])
     assert np.allclose(loaded.deletion_scores, _baseline_data().deletion_scores)
+    assert np.array_equal(loaded.foreground_pixel_counts, [4, 4])
     trial_frame = pd.read_csv(trials)
     assert len(trial_frame) == 4
     assert set(trial_frame.columns) == {

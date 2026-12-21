@@ -14,7 +14,14 @@ import pandas as pd
 import tensorflow as tf
 
 from data.dataset_registry import dataset_name_for_task, target_column_for_task
-from model_explanation.cam_faithfulness import evaluate_faithfulness
+from model_explanation.cam_faithfulness import (
+    FOREGROUND_POLICY,
+    PERTURBATION_DOMAIN,
+    NoForegroundError,
+    derive_repeat_seed,
+    evaluate_faithfulness,
+    resolve_ratio_grid,
+)
 from model_explanation.cam_generation import (
     load_image_model,
     prepare_cam_models,
@@ -56,7 +63,8 @@ def parse_args() -> argparse.Namespace:
         default="positive",
     )
     parser.add_argument("--subset", choices=["train", "val", "test"], default="val")
-    parser.add_argument("--steps", type=int, default=10)
+    parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--ratios", nargs="+", type=float, default=None)
     parser.add_argument("--random_baseline", action="store_true")
     parser.add_argument("--random_repeats", type=int, default=10)
     parser.add_argument("--random_seed", type=int, default=42)
@@ -183,6 +191,24 @@ def _positive_probabilities_from_target_scores(
     return np.where(classes == 1, scores, 1.0 - scores)
 
 
+def _binary_prediction_outcome(
+    positive_probability: float, ground_truth: object
+) -> str:
+    """Return TP/FP/TN/FN for one binary-classification prediction."""
+    if pd.isna(ground_truth):
+        raise ValueError("binary prediction outcome requires a non-missing label")
+    truth = int(ground_truth)
+    if truth not in (0, 1):
+        raise ValueError(f"binary ground truth must be 0 or 1, got {ground_truth!r}")
+    predicted = int(positive_probability >= 0.5)
+    return {
+        (1, 1): "TP",
+        (1, 0): "FP",
+        (0, 1): "FN",
+        (0, 0): "TN",
+    }[(predicted, truth)]
+
+
 def _write_faithfulness_summary(
     results: pd.DataFrame,
     output_path: Path,
@@ -235,8 +261,7 @@ def run_faithfulness(args: argparse.Namespace) -> None:
     )
     gpus = _require_tensorflow_gpu()
     print(f"TensorFlow CUDA GPUs available: {gpus}", flush=True)
-    if args.steps < 1:
-        raise ValueError("--steps must be at least 1")
+    ratios = resolve_ratio_grid(steps=args.steps, ratios=args.ratios)
     if args.perturbation_batch_size < 1:
         raise ValueError("--perturbation_batch_size must be at least 1")
     if args.random_baseline:
@@ -301,15 +326,14 @@ def run_faithfulness(args: argparse.Namespace) -> None:
     if args.random_baseline:
         random_output = (
             args.output_dir
-            / "faithfulness"
+            / "faithfulness_foreground"
             / args.source_run_id
             / "random"
             / heatmap_target
         )
-        prefix = (
-            f"{args.subset}_random_seed{args.random_seed}_"
-            f"r{args.random_repeats}_steps{args.steps}"
-        )
+        ratio_signature = hashlib.sha256(ratios.tobytes()).hexdigest()[:12]
+        prefix = (f"{args.subset}_random_seed{args.random_seed}_"
+                  f"r{args.random_repeats}_grid{ratio_signature}")
         random_curves_path = random_output / f"{prefix}_curves.npz"
         random_trials_path = random_output / f"{prefix}_trials.csv.gz"
         random_metadata_path = random_output / f"{prefix}.meta.json"
@@ -319,7 +343,6 @@ def run_faithfulness(args: argparse.Namespace) -> None:
                 args.split_type,
                 str(args.split_seed),
                 args.subset,
-                heatmap_target,
             ]
         )
         random_metadata: dict[str, object] = {
@@ -336,11 +359,14 @@ def run_faithfulness(args: argparse.Namespace) -> None:
             "split_seed": args.split_seed,
             "label_scheme": args.label_scheme,
             "subset": args.subset,
-            "steps": args.steps,
+            "ratios": ratios.tolist(),
             "random_seed": args.random_seed,
             "random_repeats": args.random_repeats,
             "perturbation_batch_size": args.perturbation_batch_size,
             "perturbation_baseline": "white_255",
+            "perturbation_domain": PERTURBATION_DOMAIN,
+            "foreground_policy": FOREGROUND_POLICY,
+            "random_order_shared_across_targets": True,
             "seed_context": seed_context,
             "dataset_signature": _dataset_signature(image_paths, ground_truths),
         }
@@ -376,7 +402,7 @@ def run_faithfulness(args: argparse.Namespace) -> None:
                 image_paths,
                 ground_truths,
                 target_mode=args.target_class,
-                steps=args.steps,
+                ratios=ratios,
                 repeats=args.random_repeats,
                 base_seed=args.random_seed,
                 seed_context=seed_context,
@@ -394,10 +420,62 @@ def run_faithfulness(args: argparse.Namespace) -> None:
     records: list[dict[str, object]] = []
     deletion_scores: list[np.ndarray] = []
     insertion_scores: list[np.ndarray] = []
-    ratios = np.linspace(0.0, 1.0, args.steps + 1)
+    foreground_counts: list[int] = []
     for row_number, ((_, row), image_path, cam_path) in enumerate(
         zip(frame.iterrows(), image_paths, heatmap_paths)
     ):
+        target_class = None
+        probability = None
+        prediction_outcome = None
+        if args.task_type == "classification":
+            if random_data is not None:
+                probability = float(random_data.positive_probabilities[row_number])
+                target_class = int(random_data.target_classes[row_number])
+            else:
+                image_for_prediction = load_image_uint8(image_path)
+                probability = float(
+                    np.asarray(
+                        models.prediction_model(
+                            image_for_prediction.astype(np.float32)[None] / 255.0,
+                            training=False,
+                        )
+                    ).reshape(-1)[0]
+                )
+                target_class = resolve_target_class(
+                    args.target_class, probability, row[target_column]
+                )
+            prediction_outcome = _binary_prediction_outcome(
+                probability, row[target_column]
+            )
+
+        # A positive-target CAM explains evidence for an actual positive model
+        # decision.  Predicted-negative molecules are retained in the audit CSV
+        # but are not mixed into positive-target faithfulness curves.
+        if (
+            args.target_class == "positive"
+            and probability is not None
+            and probability < 0.5
+        ):
+            records.append(
+                {
+                    "row_number": row_number,
+                    "image_key": image_path.stem,
+                    "status": "excluded_predicted_negative",
+                    "curve_index": None,
+                    "target_class": target_class,
+                    "positive_probability": probability,
+                    "prediction_outcome": prediction_outcome,
+                    "ground_truth": row[target_column],
+                    "reason_code": "predicted_negative",
+                    "reason": "positive-target faithfulness requires P(y=1) >= 0.5",
+                    "heatmap_minimum": None,
+                    "heatmap_maximum": None,
+                    "deletion_auc": None,
+                    "insertion_auc": None,
+                }
+            )
+            continue
+
         signal_path = no_signal_path(cam_path)
         if signal_path.is_file():
             payload = json.loads(signal_path.read_text(encoding="utf-8"))
@@ -407,9 +485,10 @@ def run_faithfulness(args: argparse.Namespace) -> None:
                     "image_key": image_path.stem,
                     "status": "no_signal",
                     "curve_index": None,
-                    "target_class": payload.get("resolved_target_class"),
-                    "positive_probability": payload.get("positive_probability"),
-                    "ground_truth": payload.get("ground_truth"),
+                    "target_class": target_class,
+                    "positive_probability": probability,
+                    "prediction_outcome": prediction_outcome,
+                    "ground_truth": row[target_column],
                     "reason_code": payload.get("reason_code"),
                     "reason": payload.get("reason"),
                     "heatmap_minimum": payload.get("heatmap_minimum"),
@@ -423,33 +502,30 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         heatmap = validate_heatmap(
             np.load(cam_path, allow_pickle=False), expected_shape=image.shape[:2]
         )
-        target_class = None
-        probability = None
-        if args.task_type == "classification":
-            if random_data is not None:
-                probability = float(random_data.positive_probabilities[row_number])
-                target_class = int(random_data.target_classes[row_number])
-            else:
-                probability = float(
-                    np.asarray(
-                        models.prediction_model(
-                            image.astype(np.float32)[None] / 255.0,
-                            training=False,
-                        )
-                    ).reshape(-1)[0]
-                )
-                target_class = resolve_target_class(
-                    args.target_class, probability, row[target_column]
-                )
-        result = evaluate_faithfulness(
-            models.prediction_model,
-            image,
-            heatmap,
-            steps=args.steps,
-            task_type=args.task_type,
-            target_class=target_class,
-            batch_size=args.perturbation_batch_size,
-        )
+        tie_seed = derive_repeat_seed(0, image_path.stem, 0, context="cam_tie_break_v1")
+        try:
+            result = evaluate_faithfulness(
+                models.prediction_model, image, heatmap, ratios=ratios,
+                task_type=args.task_type, target_class=target_class,
+                batch_size=args.perturbation_batch_size, tie_seed=tie_seed,
+            )
+        except NoForegroundError as error:
+            records.append(
+                {
+                    "row_number": row_number, "image_key": image_path.stem,
+                    "status": "no_foreground", "curve_index": None,
+                    "target_class": target_class,
+                    "positive_probability": probability,
+                    "prediction_outcome": prediction_outcome,
+                    "ground_truth": row[target_column],
+                    "reason_code": "no_foreground", "reason": str(error),
+                    "heatmap_minimum": float(heatmap.min()),
+                    "heatmap_maximum": float(heatmap.max()),
+                    "n_foreground": 0, "deletion_auc": None,
+                    "insertion_auc": None,
+                }
+            )
+            continue
         records.append(
             {
                 "row_number": row_number,
@@ -458,22 +534,25 @@ def run_faithfulness(args: argparse.Namespace) -> None:
                 "curve_index": len(deletion_scores),
                 "target_class": target_class,
                 "positive_probability": probability,
+                "prediction_outcome": prediction_outcome,
                 "ground_truth": row[target_column],
                 "reason_code": None,
                 "reason": None,
                 "heatmap_minimum": float(heatmap.min()),
                 "heatmap_maximum": float(heatmap.max()),
+                "n_foreground": result["n_foreground"],
                 "deletion_auc": result["deletion_auc"],
                 "insertion_auc": result["insertion_auc"],
             }
         )
         deletion_scores.append(result["deletion_scores"])
         insertion_scores.append(result["insertion_scores"])
+        foreground_counts.append(int(result["n_foreground"]))
         ratios = result["deletion_ks"]
 
     output = (
         args.output_dir
-        / "faithfulness"
+        / "faithfulness_foreground"
         / args.source_run_id
         / args.cam_method
         / heatmap_target
@@ -492,6 +571,15 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         results["target_class"] = random_data.target_classes
         results["original_target_score"] = random_data.original_target_scores
         results["white_target_score"] = random_data.white_target_scores
+        results["random_foreground_pixel_count"] = (
+            random_data.foreground_pixel_counts
+        )
+        evaluated_mask = results["status"] == "evaluated"
+        if not np.array_equal(
+            results.loc[evaluated_mask, "n_foreground"].to_numpy(dtype=np.int64),
+            random_data.foreground_pixel_counts[evaluated_mask.to_numpy()],
+        ):
+            raise RuntimeError("CAM and random baseline foreground counts differ")
         batched_positive_probability = _positive_probabilities_from_target_scores(
             random_data.original_target_scores,
             random_data.target_classes,
@@ -516,6 +604,19 @@ def run_faithfulness(args: argparse.Namespace) -> None:
         )
     results.to_csv(output / f"{args.subset}_results.csv", index=False)
     np.save(output / f"{args.subset}_ratios.npy", ratios, allow_pickle=False)
+    np.save(
+        output / f"{args.subset}_foreground_pixel_counts.npy",
+        np.asarray(foreground_counts, dtype=np.int64), allow_pickle=False,
+    )
+    (output / f"{args.subset}_faithfulness.meta.json").write_text(
+        json.dumps(
+            {"schema_version": 2, "perturbation_domain": PERTURBATION_DOMAIN,
+             "foreground_policy": FOREGROUND_POLICY,
+             "perturbation_baseline": "white_255", "ratios": ratios.tolist(),
+             "cam_tie_break": "seeded_permutation_v1"},
+            ensure_ascii=False, indent=2,
+        ), encoding="utf-8",
+    )
     curve_shape = (0, len(ratios))
     np.save(
         output / f"{args.subset}_deletion_scores.npy",
@@ -538,14 +639,26 @@ def run_faithfulness(args: argparse.Namespace) -> None:
             bootstrap_repeats=args.bootstrap_repeats,
             bootstrap_seed=args.random_seed,
         )
+        if args.target_class == "positive":
+            for outcome in ("TP", "FP"):
+                _write_faithfulness_summary(
+                    results[results["prediction_outcome"] == outcome],
+                    output / f"{args.subset}_faithfulness_summary_{outcome.lower()}.csv",
+                    bootstrap_repeats=args.bootstrap_repeats,
+                    bootstrap_seed=args.random_seed,
+                )
     evaluated = results[results["status"] == "evaluated"]
     n_no_signal = int((results["status"] == "no_signal").sum())
+    n_excluded_predicted_negative = int(
+        (results["status"] == "excluded_predicted_negative").sum()
+    )
     valid_rate = len(evaluated) / len(results) if len(results) else float("nan")
     if not args.no_mlflow:
         metrics: dict[str, float | int] = {
             "n_molecules": len(results),
             "n_evaluated": len(evaluated),
             "n_no_signal": n_no_signal,
+            "n_excluded_predicted_negative": n_excluded_predicted_negative,
             "valid_cam_rate": valid_rate,
         }
         if not evaluated.empty:
@@ -568,7 +681,8 @@ def run_faithfulness(args: argparse.Namespace) -> None:
                 "subset": args.subset,
                 "cam_method": args.cam_method,
                 "target_class": heatmap_target,
-                "steps": args.steps,
+                "ratios": ",".join(map(str, ratios)),
+                "perturbation_domain": PERTURBATION_DOMAIN,
             },
             metrics=metrics,
             tags={"run_type": "cam_faithfulness"},
@@ -579,12 +693,14 @@ def run_faithfulness(args: argparse.Namespace) -> None:
     if evaluated.empty:
         print(
             f"faithfulness complete: evaluated=0, no_signal={n_no_signal}, "
+            f"excluded_predicted_negative={n_excluded_predicted_negative}, "
             "no AUC values available"
         )
     else:
         print(
             f"faithfulness complete: evaluated={len(evaluated)}, "
             f"no_signal={n_no_signal}, valid_rate={valid_rate:.6f}, "
+            f"excluded_predicted_negative={n_excluded_predicted_negative}, "
             f"mean deletion AUC={evaluated.deletion_auc.mean():.6f}, "
             f"mean insertion AUC={evaluated.insertion_auc.mean():.6f}"
         )

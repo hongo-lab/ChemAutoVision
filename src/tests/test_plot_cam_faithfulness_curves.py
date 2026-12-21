@@ -25,6 +25,7 @@ def _write_run(
                 "target_class": "positive",
                 "split_type": split_type,
                 "training_seed": training_seed,
+                "perturbation_domain": "foreground",
             }
         ),
         encoding="utf-8",
@@ -47,7 +48,11 @@ def _write_run(
         np.save(result / "test_deletion_scores.npy", deletion)
         np.save(result / "test_insertion_scores.npy", insertion)
         (result / "test_results.csv").write_text(
-            "row_number,status\n0,evaluated\n1,evaluated\n", encoding="utf-8"
+            "row_number,status,curve_index,prediction_outcome,"
+            "positive_probability,ground_truth\n"
+            "0,evaluated,0,TP,0.8,1\n"
+            "1,evaluated,1,FP,0.8,0\n",
+            encoding="utf-8",
         )
     return run
 
@@ -111,6 +116,22 @@ def test_split_summary_uses_equal_model_weight(tmp_path):
     np.testing.assert_allclose(summary.insertion_mean, [0.3, 0.8, 1.0])
     assert summary.deletion_auc_mean == pytest.approx(0.625)
     assert summary.insertion_auc_mean == pytest.approx(0.725)
+
+
+def test_summary_can_select_tp_or_fp_curves(tmp_path):
+    run = _write_run(tmp_path, "run-a", "BBBP")
+
+    tp = summarize_method_curves(
+        [run], "gradcam", "positive", outcome_group="tp"
+    )
+    fp = summarize_method_curves(
+        [run], "gradcam", "positive", outcome_group="fp"
+    )
+
+    assert tp.n_molecules == 1
+    assert fp.n_molecules == 1
+    np.testing.assert_allclose(tp.deletion_mean, [0.9, 0.6, 0.4])
+    np.testing.assert_allclose(fp.deletion_mean, [0.8, 0.5, 0.3])
 
 
 def test_rejects_mismatched_ratio_grids(tmp_path):

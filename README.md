@@ -184,8 +184,14 @@ python evaluate_cam.py \
   --no_mlflow
 ```
 
+Deletion, insertion, and random ordering operate only on pixels whose RGB value
+differs from white `(255, 255, 255)`. Thus the curve ratio is the fraction of
+foreground pixels changed, and the 100% endpoints are exactly the white image
+for deletion and the original image for insertion. The default ratio grid is
+denser from 0--20%; pass `--steps` only when a legacy uniform grid is required.
+
 Every molecule and repeat receives a deterministic seed derived from the base
-seed, molecule key, repeat index, dataset, and split. The same random pixel
+seed, molecule key, repeat index, dataset, and split. The same random foreground
 ordering is used for that repeat's deletion and insertion curves. Random curves
 are cached outside the CAM-method directory and reused by GradCAM, ScoreCAM,
 and LayerCAM. Per-step prediction scores are stored in compressed NPZ files,
@@ -196,14 +202,24 @@ contents, so replacing either invalidates the cache. Cache files are published
 atomically with metadata written last; incomplete or stale caches are discarded
 and recomputed automatically.
 
+For `--target_class positive`, faithfulness curves are evaluated only for
+molecules the model predicts as positive (`P(y=1) >= 0.5`). Predicted-negative
+rows remain in `*_results.csv` with status `excluded_predicted_negative`.
+Evaluated rows carry `prediction_outcome=TP` or `FP`, and separate
+`*_faithfulness_summary_tp.csv` and `*_faithfulness_summary_fp.csv` files are
+written alongside the combined predicted-positive summary.
+
 Plot the saved test-set curves as one three-panel figure per dataset. Curves
 recorded as no-signal remain excluded:
 
 ```bash
 python src/plot_cam_faithfulness_curves.py \
-  --target-class positive \
-  --output-dir results/cam/faithfulness_plots
+  --target-class positive
 ```
+
+New results and plots are separated from the legacy all-pixel outputs under
+`results/cam/faithfulness_foreground/` and
+`results/cam/faithfulness_plots_foreground/`, respectively.
 
 The panels are ordered GradCAM, LayerCAM, and ScoreCAM. Use
 `--target-class predicted` for predicted-class explanations, or `--datasets`
@@ -218,6 +234,10 @@ The default command creates both output views under the output directory:
 - `by_split/{dataset}/`: one figure for every split. Each model is summarized
   first, then seeds 10, 42, and 99 are averaged with equal model weight. Faint
   lines show individual seed means and bands show between-seed SD.
+
+For the positive target, each view contains the combined predicted-positive
+figure plus `_tp` and `_fp` figures. Use `--outcome-groups all`,
+`--outcome-groups tp fp`, or a single group to select the desired outputs.
 
 Use `--view by_model` or `--view by_split` to generate only one view.
 
