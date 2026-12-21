@@ -15,12 +15,13 @@ import pandas as pd
 from model_explanation.cam_faithfulness import (
     derive_repeat_seed,
     evaluate_random_baseline,
+    resolve_ratio_grid,
 )
 from model_explanation.cam_generation import resolve_target_class
 from model_explanation.cam_io import load_image_uint8
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 WARN_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.005
 HIGH_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.010
 MAX_BATCH_ENDPOINT_PROBABILITY_DELTA = 0.050
@@ -40,6 +41,7 @@ class RandomBaselineData:
     insertion_scores: np.ndarray
     deletion_auc: np.ndarray
     insertion_auc: np.ndarray
+    foreground_pixel_counts: np.ndarray
 
     @property
     def repeats(self) -> int:
@@ -52,11 +54,12 @@ def build_random_baseline(
     ground_truths: Sequence[object],
     *,
     target_mode: str,
-    steps: int,
     repeats: int,
     base_seed: int,
     seed_context: str,
     batch_size: int,
+    steps: int | None = None,
+    ratios: Sequence[float] | np.ndarray | None = None,
 ) -> RandomBaselineData:
     if repeats < 1:
         raise ValueError("random repeats must be at least 1")
@@ -73,7 +76,8 @@ def build_random_baseline(
     insertion_score_rows: list[np.ndarray] = []
     deletion_auc_rows: list[np.ndarray] = []
     insertion_auc_rows: list[np.ndarray] = []
-    ratios = np.linspace(0.0, 1.0, steps + 1)
+    ratios = resolve_ratio_grid(steps=steps, ratios=ratios)
+    foreground_pixel_counts: list[int] = []
 
     for image_path, ground_truth in zip(image_paths, ground_truths):
         image = load_image_uint8(image_path)
@@ -100,7 +104,7 @@ def build_random_baseline(
             model,
             image,
             repeat_seeds=seeds,
-            steps=steps,
+            ratios=ratios,
             target_class=target_class,
             batch_size=batch_size,
         )
@@ -174,8 +178,9 @@ def build_random_baseline(
         insertion_score_rows.append(insertion)
         deletion_auc_rows.append(np.asarray(result["deletion_auc"], dtype=np.float32))
         insertion_auc_rows.append(np.asarray(result["insertion_auc"], dtype=np.float32))
+        foreground_pixel_counts.append(int(result["n_foreground"]))
 
-    curve_shape = (0, repeats, steps + 1)
+    curve_shape = (0, repeats, len(ratios))
     auc_shape = (0, repeats)
     return RandomBaselineData(
         row_numbers=np.arange(len(image_paths), dtype=np.int64),
@@ -210,6 +215,7 @@ def build_random_baseline(
             if insertion_auc_rows
             else np.empty(auc_shape, dtype=np.float32)
         ),
+        foreground_pixel_counts=np.asarray(foreground_pixel_counts, dtype=np.int64),
     )
 
 
@@ -264,6 +270,7 @@ def save_random_baseline(
                 insertion_scores=data.insertion_scores,
                 deletion_auc=data.deletion_auc,
                 insertion_auc=data.insertion_auc,
+                foreground_pixel_counts=data.foreground_pixel_counts,
             )
         pd.DataFrame.from_records(records).to_csv(
             trials_temporary, index=False, compression="gzip"
@@ -310,4 +317,5 @@ def load_random_baseline(
             insertion_scores=values["insertion_scores"],
             deletion_auc=values["deletion_auc"],
             insertion_auc=values["insertion_auc"],
+            foreground_pixel_counts=values["foreground_pixel_counts"],
         )

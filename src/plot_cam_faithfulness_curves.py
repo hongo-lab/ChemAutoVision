@@ -22,8 +22,8 @@ import numpy as np
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_INPUT_DIR = REPO_ROOT / "results" / "cam" / "faithfulness"
-DEFAULT_OUTPUT_DIR = REPO_ROOT / "results" / "cam" / "faithfulness_plots"
+DEFAULT_INPUT_DIR = REPO_ROOT / "results" / "cam" / "faithfulness_foreground"
+DEFAULT_OUTPUT_DIR = REPO_ROOT / "results" / "cam" / "faithfulness_plots_foreground"
 CAM_METHODS = ("gradcam", "layercam", "scorecam")
 METHOD_LABELS = {
     "gradcam": "GradCAM",
@@ -31,6 +31,7 @@ METHOD_LABELS = {
     "scorecam": "ScoreCAM",
 }
 EXPECTED_TRAINING_SEEDS = (10, 42, 99)
+OUTCOME_GROUPS = ("all", "tp", "fp")
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,8 @@ def _metadata_for_run(run_dir: Path, target_class: str) -> dict[str, object]:
         raise ValueError(f"source_run_id does not match directory: {metadata_files[0]}")
     if metadata.get("target_class") != target_class:
         raise ValueError(f"target_class does not match requested value: {metadata_files[0]}")
+    if metadata.get("perturbation_domain") != "foreground":
+        raise ValueError(f"expected foreground perturbation metadata: {metadata_files[0]}")
     return metadata
 
 
@@ -134,12 +137,41 @@ def discover_dataset_runs(
     return grouped
 
 
+def _prediction_outcome_from_row(row: dict[str, str]) -> str:
+    """Read or reconstruct a binary prediction outcome from a result row."""
+    stored = row.get("prediction_outcome", "").upper()
+    if stored in {"TP", "FP", "TN", "FN"}:
+        return stored
+    try:
+        probability = float(row["positive_probability"])
+        truth = int(float(row["ground_truth"]))
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(
+            "TP/FP grouping requires prediction_outcome or both "
+            "positive_probability and ground_truth"
+        ) from error
+    if truth not in (0, 1):
+        raise ValueError(f"ground_truth must be 0 or 1, got {truth}")
+    predicted = int(probability >= 0.5)
+    return {
+        (1, 1): "TP",
+        (1, 0): "FP",
+        (0, 1): "FN",
+        (0, 0): "TN",
+    }[(predicted, truth)]
+
+
 def summarize_method_curves(
-    run_dirs: Sequence[Path], method: str, target_class: str
+    run_dirs: Sequence[Path],
+    method: str,
+    target_class: str,
+    outcome_group: str = "all",
 ) -> CurveSummary:
     """Pool saved molecule curves and calculate mean, SD, and mean AUC."""
     if method not in CAM_METHODS:
         raise ValueError(f"unsupported CAM method: {method}")
+    if outcome_group not in OUTCOME_GROUPS:
+        raise ValueError(f"unsupported outcome group: {outcome_group}")
     deletion_parts: list[np.ndarray] = []
     insertion_parts: list[np.ndarray] = []
     random_deletion_parts: list[np.ndarray] = []
@@ -175,15 +207,34 @@ def summarize_method_curves(
 
         results_path = result_dir / "test_results.csv"
         with results_path.open(encoding="utf-8", newline="") as handle:
-            evaluated_rows = [
-                int(row["row_number"])
-                for row in csv.DictReader(handle)
-                if row["status"] == "evaluated"
-            ]
-        if len(evaluated_rows) != len(deletion):
+            result_rows = list(csv.DictReader(handle))
+        all_evaluated = [row for row in result_rows if row["status"] == "evaluated"]
+        if len(all_evaluated) != len(deletion):
             raise ValueError(
                 f"evaluated result rows do not match curve count in {result_dir}"
             )
+        selected_rows = all_evaluated
+        if target_class == "positive":
+            selected_rows = [
+                row
+                for row in selected_rows
+                if float(row["positive_probability"]) >= 0.5
+            ]
+        if outcome_group != "all":
+            expected = outcome_group.upper()
+            selected_rows = [
+                row
+                for row in selected_rows
+                if _prediction_outcome_from_row(row) == expected
+            ]
+        evaluated_rows = [int(row["row_number"]) for row in selected_rows]
+        curve_indices = np.asarray(
+            [
+                int(float(row.get("curve_index", index)))
+                for index, row in enumerate(selected_rows)
+            ],
+            dtype=int,
+        )
 
         random_dir = run_dir / "random" / target_class
         random_files = sorted(random_dir.glob("*_curves.npz"))
@@ -224,8 +275,8 @@ def summarize_method_curves(
                 f"evaluated row {error.args[0]} is absent from {random_files[0]}"
             ) from error
 
-        deletion_parts.append(deletion)
-        insertion_parts.append(insertion)
+        deletion_parts.append(deletion[curve_indices])
+        insertion_parts.append(insertion[curve_indices])
         random_deletion_parts.append(
             random_deletion[selected_indices].reshape(-1, len(ratios))
         )
@@ -271,11 +322,14 @@ def summarize_method_curves(
 
 
 def summarize_split_method_curves(
-    run_dirs: Sequence[Path], method: str, target_class: str
+    run_dirs: Sequence[Path],
+    method: str,
+    target_class: str,
+    outcome_group: str = "all",
 ) -> SplitCurveSummary:
     """Average seed-level model summaries with equal model weight."""
     model_summaries = tuple(
-        summarize_method_curves([run_dir], method, target_class)
+        summarize_method_curves([run_dir], method, target_class, outcome_group)
         for run_dir in run_dirs
     )
     if not model_summaries:
@@ -336,6 +390,7 @@ def plot_dataset(
     output_path: Path,
     dpi: int,
     figure_title: str | None = None,
+    outcome_group: str = "all",
 ) -> None:
     """Write one three-panel molecule-level figure for one source model."""
     import matplotlib
@@ -345,7 +400,9 @@ def plot_dataset(
     import matplotlib.pyplot as plt
 
     summaries = {
-        method: summarize_method_curves(run_dirs, method, target_class)
+        method: summarize_method_curves(
+            run_dirs, method, target_class, outcome_group
+        )
         for method in CAM_METHODS
     }
     figure, axes = plt.subplots(1, 3, figsize=(15, 4.5), sharex=True, sharey=True)
@@ -404,7 +461,7 @@ def plot_dataset(
         axis.set_title(
             f"{dataset} / {METHOD_LABELS[method]} (N={summary.n_molecules})"
         )
-        axis.set_xlabel("Ratio of pixels masked / revealed")
+        axis.set_xlabel("Ratio of foreground pixels masked / revealed")
         axis.set_xlim(0, 1)
         axis.set_ylim(0, 1)
         axis.grid(True, linestyle="--", linewidth=0.6, alpha=0.35)
@@ -429,6 +486,7 @@ def plot_split(
     target_class: str,
     output_path: Path,
     dpi: int,
+    outcome_group: str = "all",
 ) -> None:
     """Write one equal-seed-weight three-panel figure for a data split."""
     import matplotlib
@@ -439,7 +497,9 @@ def plot_split(
     seeds = sorted(seed_runs)
     run_dirs = [seed_runs[seed] for seed in seeds]
     summaries = {
-        method: summarize_split_method_curves(run_dirs, method, target_class)
+        method: summarize_split_method_curves(
+            run_dirs, method, target_class, outcome_group
+        )
         for method in CAM_METHODS
     }
     figure, axes = plt.subplots(1, 3, figsize=(15, 4.5), sharex=True, sharey=True)
@@ -533,7 +593,7 @@ def plot_split(
         axis.set_title(
             f"{dataset} / {METHOD_LABELS[method]} ({len(seeds)} seeds)"
         )
-        axis.set_xlabel("Ratio of pixels masked / revealed")
+        axis.set_xlabel("Ratio of foreground pixels masked / revealed")
         axis.set_xlim(0, 1)
         axis.set_ylim(0, 1)
         axis.grid(True, linestyle="--", linewidth=0.6, alpha=0.35)
@@ -542,7 +602,9 @@ def plot_split(
     axes[0].set_ylabel("Target-class score (seed mean ± 1 SD)")
     seed_text = ", ".join(map(str, seeds))
     figure.suptitle(
-        f"{dataset} / {split_type} — seeds: {seed_text} — target: {target_class}",
+        f"{dataset} / {split_type}"
+        f"{' / ' + outcome_group.upper() if outcome_group != 'all' else ''}"
+        f" — seeds: {seed_text} — target: {target_class}",
         fontsize=13,
     )
     figure.tight_layout(rect=(0, 0, 1, 0.94))
@@ -571,6 +633,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="all",
         help="Select individual-model figures, split summaries, or both.",
     )
+    parser.add_argument(
+        "--outcome-groups",
+        nargs="+",
+        choices=OUTCOME_GROUPS,
+        default=None,
+        help=(
+            "Plot all evaluated predicted-positive molecules and/or their TP/FP "
+            "subgroups. TP/FP require prediction_outcome in the result CSV."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -579,6 +651,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.dpi < 1:
         raise ValueError("--dpi must be at least 1")
     grouped = discover_dataset_runs(args.input_dir, args.target_class)
+    outcome_groups = args.outcome_groups or (
+        list(OUTCOME_GROUPS) if args.target_class == "positive" else ["all"]
+    )
     datasets = args.datasets or sorted(grouped, key=str.casefold)
     unknown = sorted(set(datasets) - set(grouped))
     if unknown:
@@ -599,48 +674,55 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             dataset_name = _safe_filename(dataset)
             split_name = _safe_filename(split_type)
-            if args.view in ("all", "by_model"):
-                for seed, run_dir in sorted(seed_runs.items()):
+            for outcome_group in dict.fromkeys(outcome_groups):
+                outcome_suffix = "" if outcome_group == "all" else f"_{outcome_group}"
+                outcome_title = (
+                    "" if outcome_group == "all" else f" / {outcome_group.upper()}"
+                )
+                if args.view in ("all", "by_model"):
+                    for seed, run_dir in sorted(seed_runs.items()):
+                        output_path = (
+                            args.output_dir
+                            / "by_model"
+                            / dataset_name
+                            / (
+                                f"{dataset_name}_{split_name}_seed{seed}_"
+                                f"{args.target_class}{outcome_suffix}.{args.format}"
+                            )
+                        )
+                        plot_dataset(
+                            dataset,
+                            [run_dir],
+                            target_class=args.target_class,
+                            output_path=output_path,
+                            dpi=args.dpi,
+                            figure_title=(
+                                f"{dataset} / {split_type} / seed {seed}{outcome_title} — "
+                                f"target: {args.target_class}"
+                            ),
+                            outcome_group=outcome_group,
+                        )
+                        print(f"saved {output_path}")
+                if args.view in ("all", "by_split"):
                     output_path = (
                         args.output_dir
-                        / "by_model"
+                        / "by_split"
                         / dataset_name
                         / (
-                            f"{dataset_name}_{split_name}_seed{seed}_"
-                            f"{args.target_class}.{args.format}"
+                            f"{dataset_name}_{split_name}_{args.target_class}"
+                            f"{outcome_suffix}.{args.format}"
                         )
                     )
-                    plot_dataset(
+                    plot_split(
                         dataset,
-                        [run_dir],
+                        split_type,
+                        seed_runs,
                         target_class=args.target_class,
                         output_path=output_path,
                         dpi=args.dpi,
-                        figure_title=(
-                            f"{dataset} / {split_type} / seed {seed} — "
-                            f"target: {args.target_class}"
-                        ),
+                        outcome_group=outcome_group,
                     )
                     print(f"saved {output_path}")
-            if args.view in ("all", "by_split"):
-                output_path = (
-                    args.output_dir
-                    / "by_split"
-                    / dataset_name
-                    / (
-                        f"{dataset_name}_{split_name}_{args.target_class}."
-                        f"{args.format}"
-                    )
-                )
-                plot_split(
-                    dataset,
-                    split_type,
-                    seed_runs,
-                    target_class=args.target_class,
-                    output_path=output_path,
-                    dpi=args.dpi,
-                )
-                print(f"saved {output_path}")
     return 0
 
 
