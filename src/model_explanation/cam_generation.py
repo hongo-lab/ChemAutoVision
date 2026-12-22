@@ -181,15 +181,30 @@ def _build_binary_logit_model(model: tf.keras.Model) -> tf.keras.Model | None:
     saturated sigmoid probabilities.  A separate linear copy of the output
     layer preserves the trained weights while exposing its pre-sigmoid value.
     """
-    if len(tf.nest.flatten(model.outputs)) != 1 or not model.layers:
+    outputs = tf.nest.flatten(model.outputs)
+    if len(outputs) != 1 or not model.layers:
         return None
-    output_layer = model.layers[-1]
+    history = outputs[0]._keras_history
+    output_layer = getattr(history, "layer", None) or getattr(
+        history, "operation", None
+    )
+    node_index = getattr(history, "node_index", None)
+    if output_layer is None or node_index is None:
+        return None
+    try:
+        layer_input = output_layer.get_input_at(node_index)
+    except (AttributeError, RuntimeError, ValueError):
+        return None
+    layer_inputs = tf.nest.flatten(layer_input)
+    if len(layer_inputs) != 1:
+        return None
+    layer_input = layer_inputs[0]
     activation = getattr(output_layer, "activation", None)
     if activation is None or tf.keras.activations.serialize(activation) != "sigmoid":
         return None
 
     if isinstance(output_layer, tf.keras.layers.Activation):
-        return tf.keras.Model(model.inputs, output_layer.input, name="scorecam_logits")
+        return tf.keras.Model(model.inputs, layer_input, name="scorecam_logits")
 
     config = output_layer.get_config()
     if "activation" not in config:
@@ -198,7 +213,7 @@ def _build_binary_logit_model(model: tf.keras.Model) -> tf.keras.Model | None:
     config["name"] = f"{output_layer.name}_scorecam_linear"
     try:
         linear_layer = output_layer.__class__.from_config(config)
-        logits = linear_layer(output_layer.input)
+        logits = linear_layer(layer_input)
         logit_model = tf.keras.Model(model.inputs, logits, name="scorecam_logits")
         linear_layer.set_weights(output_layer.get_weights())
     except (TypeError, ValueError):
