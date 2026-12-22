@@ -96,6 +96,27 @@ def test_prepare_cam_models_detects_small_nested_autokeras_backbone():
     assert models.scorecam_logit_model is not None
 
 
+def test_autokeras_logit_model_uses_rebuilt_output_layer_node():
+    backbone_inputs = tf.keras.Input(shape=(8, 8, 3))
+    features = tf.keras.layers.Conv2D(2, 3, activation="relu")(backbone_inputs)
+    backbone = tf.keras.Model(backbone_inputs, features, name="shared_backbone")
+
+    inputs = tf.keras.Input(shape=(8, 8, 3))
+    nested_features = backbone(inputs)
+    pooled = tf.keras.layers.GlobalAveragePooling2D()(nested_features)
+    linear_output = tf.keras.layers.Dense(1)(pooled)
+    outputs = tf.keras.layers.Activation("sigmoid")(linear_output)
+    model = tf.keras.Model(inputs, outputs)
+
+    models = prepare_cam_models(model, "autokeras", input_shape=(8, 8, 3))
+    assert models.scorecam_logit_model is not None
+
+    image = np.random.default_rng(2).random((1, 8, 8, 3), dtype=np.float32)
+    probability = np.asarray(models.cam_model(image, training=False))
+    logit = np.asarray(models.scorecam_logit_model(image, training=False))
+    np.testing.assert_allclose(tf.math.sigmoid(logit).numpy(), probability, atol=1e-7)
+
+
 def test_prepare_cam_models_resolves_stage_end_at_requested_resolution():
     inputs = tf.keras.Input(shape=(16, 16, 3))
     branch = tf.keras.layers.Conv2D(3, 1)(inputs)
