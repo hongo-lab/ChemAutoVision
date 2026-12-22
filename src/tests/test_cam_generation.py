@@ -64,6 +64,11 @@ def test_prepare_cam_models_accepts_flat_autokeras_export():
     assert models.cam_model is model
     assert models.backbone is not None
     assert models.backbone.output_shape == (None, 6, 6, 2)
+    assert models.target_layer_name is None
+    assert models.target_feature_shape is None
+    assert models.actual_target_layer_name == model.layers[1].name
+    assert models.actual_target_feature_shape == (6, 6, 2)
+    assert models.scorecam_logit_model is not None
 
 
 def test_prepare_cam_models_detects_small_nested_autokeras_backbone():
@@ -86,6 +91,9 @@ def test_prepare_cam_models_detects_small_nested_autokeras_backbone():
     assert models.cam_model.output_shape == (None, 1)
     assert models.target_layer_name is None
     assert models.target_feature_shape is None
+    assert models.actual_target_layer_name == models.backbone.layers[-1].name
+    assert models.actual_target_feature_shape == (6, 6, 2)
+    assert models.scorecam_logit_model is not None
 
 
 def test_prepare_cam_models_resolves_stage_end_at_requested_resolution():
@@ -108,6 +116,8 @@ def test_prepare_cam_models_resolves_stage_end_at_requested_resolution():
 
     assert models.target_layer_name == "stage16_add"
     assert models.target_feature_shape == (16, 16, 3)
+    assert models.actual_target_layer_name == "stage16_add"
+    assert models.actual_target_feature_shape == (16, 16, 3)
     assert models.backbone is not None
     assert models.backbone.output_shape == (None, 16, 16, 3)
 
@@ -142,7 +152,7 @@ def test_gradient_cam_methods_run_for_an_ordinary_keras_cnn(method):
     assert 0.0 <= heatmap.min() < heatmap.max() <= 1.0
 
 
-def test_scorecam_uses_white_baseline_with_original_weighting_and_aggregation():
+def test_scorecam_upsamples_before_normalizing_like_paper_algorithm():
     class MeanModel:
         def __call__(self, inputs, training=False):
             values = np.asarray(inputs).mean(axis=(1, 2, 3))
@@ -159,8 +169,8 @@ def test_scorecam_uses_white_baseline_with_original_weighting_and_aggregation():
             )
             return np.repeat(activation[None], len(inputs), axis=0)
 
-    image = np.ones((1, 2, 2, 3), dtype=np.float32)
-    image[:, :, 1, :] = 0.5
+    image = np.ones((1, 3, 3, 3), dtype=np.float32)
+    image[:, 1:, 1:, :] = 0.5
     heatmap = scorecam(
         MeanModel(),
         FixedBackbone(),
@@ -168,18 +178,28 @@ def test_scorecam_uses_white_baseline_with_original_weighting_and_aggregation():
         target_class=1,
         task_type="classification",
         batch_size=1,
-        score_space="probability_legacy",
+        score_space="logit",
+        logit_model=MeanModel(),
     )
 
-    score_differences = np.array([0.0, -0.25], dtype=np.float32)
-    weights = np.exp(score_differences) / np.exp(score_differences).sum()
-    expected = np.array(
-        [
-            [weights[0], 2.0 * weights[1]],
-            [weights[0], 2.0 * weights[1]],
-        ],
-        dtype=np.float32,
+    activations = FixedBackbone()(image)[0]
+    masks = []
+    for channel in range(activations.shape[-1]):
+        resized = tf.image.resize(
+            activations[None, :, :, channel : channel + 1], (3, 3)
+        ).numpy()[0, :, :, 0]
+        masks.append((resized - resized.min()) / (resized.max() - resized.min()))
+    baseline_score = 1.0
+    masked_scores = np.array(
+        [(1.0 + mask[:, :, None] * (image[0] - 1.0)).mean() for mask in masks]
     )
+    score_differences = masked_scores - baseline_score
+    weights = np.exp(score_differences - score_differences.max())
+    weights /= weights.sum()
+    expected = np.maximum(np.einsum("k,hwk->hw", weights, activations), 0.0)
+    expected = tf.image.resize(expected[None, :, :, None], (3, 3)).numpy()[
+        0, :, :, 0
+    ]
     expected = (expected - expected.min()) / (expected.max() - expected.min() + 1e-8)
 
     np.testing.assert_allclose(heatmap, expected, rtol=1e-6, atol=1e-6)
@@ -190,6 +210,11 @@ def test_scorecam_logit_scoring_differs_from_legacy_probability_scoring():
         def __call__(self, inputs, training=False):
             means = np.asarray(inputs).mean(axis=(1, 2, 3))
             return (0.15 + 0.7 * means[:, None]).astype(np.float32)
+
+    class LogitModel:
+        def __call__(self, inputs, training=False):
+            means = np.asarray(inputs).mean(axis=(1, 2, 3))
+            return (5.0 * means[:, None] - 2.0).astype(np.float32)
 
     class FixedBackbone:
         def __call__(self, inputs, training=False):
@@ -221,7 +246,56 @@ def test_scorecam_logit_scoring_differs_from_legacy_probability_scoring():
         task_type="classification",
         batch_size=1,
         score_space="logit",
+        logit_model=LogitModel(),
     )
 
     assert not np.allclose(logit, legacy)
     assert 0.0 <= logit.min() < logit.max() <= 1.0
+
+
+def test_prepare_cam_models_exposes_true_pre_sigmoid_logits():
+    inputs = tf.keras.Input(shape=(4, 4, 1))
+    features = tf.keras.layers.Conv2D(1, 1, activation="relu")(inputs)
+    pooled = tf.keras.layers.GlobalAveragePooling2D()(features)
+    outputs = tf.keras.layers.Dense(1, activation="sigmoid")(pooled)
+    model = tf.keras.Model(inputs, outputs)
+    models = prepare_cam_models(model, "keras", input_shape=(4, 4, 1))
+    assert models.scorecam_logit_model is not None
+
+    image = np.arange(16, dtype=np.float32).reshape(1, 4, 4, 1) / 15.0
+    probability = np.asarray(models.cam_model(image, training=False))
+    logit = np.asarray(models.scorecam_logit_model(image, training=False))
+    np.testing.assert_allclose(tf.math.sigmoid(logit).numpy(), probability, atol=1e-7)
+
+
+def test_scorecam_excludes_constant_activation_channels_from_scoring():
+    class RecordingModel:
+        def __init__(self):
+            self.batch_sizes = []
+
+        def __call__(self, inputs, training=False):
+            self.batch_sizes.append(len(inputs))
+            values = np.asarray(inputs).mean(axis=(1, 2, 3))
+            return values[:, None].astype(np.float32)
+
+    class Backbone:
+        def __call__(self, inputs, training=False):
+            activation = np.array(
+                [[[4.0, 0.0], [4.0, 1.0]], [[4.0, 2.0], [4.0, 3.0]]],
+                dtype=np.float32,
+            )
+            return np.repeat(activation[None], len(inputs), axis=0)
+
+    model = RecordingModel()
+    image = np.full((1, 2, 2, 1), 0.5, dtype=np.float32)
+    scorecam(
+        model,
+        Backbone(),
+        image,
+        target_class=1,
+        task_type="classification",
+        batch_size=32,
+        score_space="probability_legacy",
+    )
+
+    assert model.batch_sizes == [1, 1]
