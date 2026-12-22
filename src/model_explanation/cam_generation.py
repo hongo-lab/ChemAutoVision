@@ -52,6 +52,9 @@ class CamModels:
     layercam_model: tf.keras.Model
     target_layer_name: str | None = None
     target_feature_shape: tuple[int, int, int] | None = None
+    scorecam_logit_model: tf.keras.Model | None = None
+    actual_target_layer_name: str | None = None
+    actual_target_feature_shape: tuple[int, int, int] | None = None
 
 
 def load_image_model(model_path: str | Path, model_family: str) -> tf.keras.Model:
@@ -153,6 +156,11 @@ def prepare_cam_models(
         backbone = tf.keras.Model(cam_model.inputs, resolved.output)
         resolved_name = resolved.name
         resolved_shape = tuple(int(value) for value in resolved.output_shape[1:])
+    actual_name = resolved_name or backbone.layers[-1].name
+    actual_shape = resolved_shape or tuple(
+        int(value) for value in backbone.output_shape[1:]
+    )
+    scorecam_logit_model = _build_binary_logit_model(cam_model)
     return CamModels(
         prediction_model,
         cam_model,
@@ -160,7 +168,42 @@ def prepare_cam_models(
         layercam_model,
         resolved_name,
         resolved_shape,
+        scorecam_logit_model,
+        actual_name,
+        actual_shape,
     )
+
+
+def _build_binary_logit_model(model: tf.keras.Model) -> tf.keras.Model | None:
+    """Return a model exposing the value immediately before a sigmoid output.
+
+    Score-CAM's logit formulation must not reconstruct logits from rounded or
+    saturated sigmoid probabilities.  A separate linear copy of the output
+    layer preserves the trained weights while exposing its pre-sigmoid value.
+    """
+    if len(tf.nest.flatten(model.outputs)) != 1 or not model.layers:
+        return None
+    output_layer = model.layers[-1]
+    activation = getattr(output_layer, "activation", None)
+    if activation is None or tf.keras.activations.serialize(activation) != "sigmoid":
+        return None
+
+    if isinstance(output_layer, tf.keras.layers.Activation):
+        return tf.keras.Model(model.inputs, output_layer.input, name="scorecam_logits")
+
+    config = output_layer.get_config()
+    if "activation" not in config:
+        return None
+    config["activation"] = "linear"
+    config["name"] = f"{output_layer.name}_scorecam_linear"
+    try:
+        linear_layer = output_layer.__class__.from_config(config)
+        logits = linear_layer(output_layer.input)
+        logit_model = tf.keras.Model(model.inputs, logits, name="scorecam_logits")
+        linear_layer.set_weights(output_layer.get_weights())
+    except (TypeError, ValueError):
+        return None
+    return logit_model
 
 
 def resolve_cam_target_layer(
@@ -427,13 +470,14 @@ def scorecam(
     task_type: str,
     batch_size: int = 32,
     score_space: ScorecamScoreSpace = "logit",
+    logit_model: tf.keras.Model | None = None,
 ) -> np.ndarray:
     """Compute Score-CAM as defined in Wang et al. (CVPRW 2020).
 
-    The normalized, upsampled activation maps are used only as masks for the
-    model inputs.  Because the molecular images have a white background, masked
-    regions are replaced with a white baseline instead of the paper's zero
-    baseline.  Channel weights are a softmax over all masked-input target scores,
+    The activation maps are upsampled and then normalized for use only as masks
+    for the model inputs.  Because the molecular images have a white background,
+    masked regions are replaced with a white baseline instead of the paper's
+    zero baseline.  Channel weights are a softmax over all masked-input target scores,
     and the final CAM is the weighted sum of the original activation maps
     followed by ReLU and upsampling.  Regression retains the analogous raw-output
     extension used by this project.
@@ -445,6 +489,10 @@ def scorecam(
         )
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
+    if inputs.ndim != 4 or inputs.shape[0] != 1:
+        raise ValueError(
+            f"ScoreCAM requires exactly one input image, got shape {inputs.shape}"
+        )
 
     height, width = inputs.shape[1:3]
     image = inputs[0]
@@ -455,7 +503,31 @@ def scorecam(
         )
 
     def scores(batch: np.ndarray) -> np.ndarray:
-        predictions = np.asarray(cam_model(batch, training=False)).reshape(-1)
+        if task_type == "classification" and score_space == "logit":
+            if target_class not in (0, 1):
+                raise ValueError("classification ScoreCAM requires target_class 0 or 1")
+            if logit_model is None:
+                raise CamModelConfigurationError(
+                    "logit ScoreCAM requires a one-output sigmoid layer whose "
+                    "pre-sigmoid output can be exposed"
+                )
+            positive_logits = np.asarray(logit_model(batch, training=False))
+            if positive_logits.shape != (len(batch), 1):
+                raise ValueError(
+                    "ScoreCAM logit model requires one scalar output per image, "
+                    f"got shape {positive_logits.shape}"
+                )
+            positive_logits = positive_logits[:, 0]
+            target_logits = positive_logits if target_class == 1 else -positive_logits
+            return target_logits.astype(np.float32)
+
+        predictions = np.asarray(cam_model(batch, training=False))
+        if predictions.shape != (len(batch), 1):
+            raise ValueError(
+                "ScoreCAM requires one scalar model output per image, "
+                f"got shape {predictions.shape}"
+            )
+        predictions = predictions[:, 0]
         if task_type == "regression":
             return predictions.astype(np.float32)
         if task_type == "classification":
@@ -464,42 +536,42 @@ def scorecam(
             if score_space == "probability_legacy":
                 target_scores = predictions if target_class == 1 else 1.0 - predictions
                 return target_scores.astype(np.float32)
-            if score_space != "logit":
-                raise ValueError(f"unsupported ScoreCAM score space: {score_space!r}")
-            if np.any(predictions < 0.0) or np.any(predictions > 1.0):
-                raise ValueError(
-                    "logit ScoreCAM expects a one-output sigmoid probability model"
-                )
-            epsilon = np.finfo(np.float32).eps
-            probabilities = np.clip(predictions, epsilon, 1.0 - epsilon)
-            positive_logits = np.log(probabilities) - np.log1p(-probabilities)
-            target_logits = positive_logits if target_class == 1 else -positive_logits
-            return target_logits.astype(np.float32)
+            raise ValueError(f"unsupported ScoreCAM score space: {score_space!r}")
         raise ValueError(f"unsupported task_type: {task_type!r}")
 
     baseline = np.ones_like(inputs, dtype=np.float32)
     baseline_score = float(scores(baseline)[0])
 
-    channel_count = activations.shape[-1]
-    score_differences = np.empty(channel_count, dtype=np.float32)
-    for start in range(0, channel_count, batch_size):
-        end = min(start + batch_size, channel_count)
-        masked = np.ones(
+    valid_channels: list[int] = []
+    masks: list[np.ndarray] = []
+    for channel in range(activations.shape[-1]):
+        activation = activations[:, :, channel]
+        resized = tf.image.resize(
+            activation[None, :, :, None],
+            [height, width],
+            method="bilinear",
+        ).numpy()[0, :, :, 0]
+        low = float(resized.min())
+        high = float(resized.max())
+        if high - low <= 1e-8:
+            continue
+        valid_channels.append(channel)
+        masks.append((resized - low) / (high - low))
+
+    if not valid_channels:
+        raise NoAttributionSignalError(
+            "ScoreCAM found no non-constant activation channels",
+            reason_code="constant_activation_channels",
+        )
+
+    score_differences = np.empty(len(valid_channels), dtype=np.float32)
+    for start in range(0, len(valid_channels), batch_size):
+        end = min(start + batch_size, len(valid_channels))
+        masked = np.empty(
             (end - start, height, width, image.shape[-1]), dtype=np.float32
         )
-        for offset, channel in enumerate(range(start, end)):
-            activation = activations[:, :, channel]
-            low = float(activation.min())
-            high = float(activation.max())
-            if high - low <= 1e-8:
-                continue
-            normalized = (activation - low) / (high - low)
-            resized = tf.image.resize(
-                normalized[None, :, :, None],
-                [height, width],
-                method="bilinear",
-            ).numpy()[0, :, :, 0]
-            mask = resized[:, :, None]
+        for offset, mask_2d in enumerate(masks[start:end]):
+            mask = mask_2d[:, :, None]
             masked[offset] = baseline[0] + mask * (image - baseline[0])
 
         score_differences[start:end] = scores(masked) - baseline_score
@@ -510,7 +582,8 @@ def scorecam(
     exponentials = np.exp(shifted_scores)
     weights = exponentials / exponentials.sum()
 
-    cam = np.maximum(np.einsum("k,hwk->hw", weights, activations), 0.0)
+    selected_activations = activations[:, :, valid_channels]
+    cam = np.maximum(np.einsum("k,hwk->hw", weights, selected_activations), 0.0)
     cam = tf.image.resize(
         cam[None, :, :, None], [height, width], method="bilinear"
     ).numpy()[0, :, :, 0]
@@ -558,6 +631,7 @@ def generate_cam_heatmap(
             task_type=task_type,
             batch_size=scorecam_batch_size,
             score_space=scorecam_score_space,
+            logit_model=models.scorecam_logit_model,
         )
 
     from tf_keras_vis.gradcam import Gradcam

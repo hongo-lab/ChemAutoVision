@@ -16,11 +16,50 @@ from settings import IMG_SIZE
 from utils.split import make_split_csv_paths
 
 
+SCORECAM_CONFIG_FILENAME = "scorecam_generation_config.json"
+SCORECAM_IMPLEMENTATION_VERSION = 2
+
+
 def _write_manifest(path: Path, records: list[dict[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.tmp")
     pd.DataFrame(records).to_csv(temporary, index=False)
     os.replace(temporary, path)
+
+
+def _write_json(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+
+
+def _ensure_scorecam_generation_config(
+    output_directory: Path, config: dict[str, object]
+) -> Path:
+    """Write an immutable ScoreCAM configuration or reject mixed artifacts."""
+    config_path = output_directory / SCORECAM_CONFIG_FILENAME
+    if config_path.is_file():
+        existing = json.loads(config_path.read_text(encoding="utf-8"))
+        if existing != config:
+            raise RuntimeError(
+                "ScoreCAM generation settings do not match the existing output "
+                f"directory: {config_path}. Back up or remove the existing "
+                "ScoreCAM directory before regenerating with different settings."
+            )
+        return config_path
+
+    if output_directory.is_dir() and any(output_directory.iterdir()):
+        raise RuntimeError(
+            "existing ScoreCAM output has no generation configuration: "
+            f"{output_directory}. Back up the legacy ScoreCAM directory before "
+            "generating new artifacts."
+        )
+    _write_json(config_path, config)
+    return config_path
 
 
 def _require_tensorflow_gpu() -> list[object]:
@@ -177,6 +216,33 @@ def main() -> None:
         args.cam_method,
         heatmap_target,
     )
+    if args.cam_method == "scorecam":
+        scorecam_config: dict[str, object] = {
+            "implementation_version": SCORECAM_IMPLEMENTATION_VERSION,
+            "source_run_id": args.source_run_id,
+            "model_path": str(Path(args.model_path).resolve()),
+            "model_family": args.model_family,
+            "dataset": dataset_name,
+            "task_type": args.task_type,
+            "split_type": args.split_type,
+            "split_seed": args.split_seed,
+            "label_scheme": args.label_scheme,
+            "target_policy": heatmap_target,
+            "score_space": args.scorecam_score_space,
+            "scorecam_batch_size": args.scorecam_batch_size,
+            "target_layer_name": models.actual_target_layer_name,
+            "target_feature_shape": list(models.actual_target_feature_shape or ()),
+            "mask_processing": "bilinear_upsample_then_minmax",
+            "mask_baseline": "white",
+            "constant_channel_policy": "exclude",
+            "logit_source": (
+                "pre_sigmoid"
+                if args.task_type == "classification"
+                and args.scorecam_score_space == "logit"
+                else "not_applicable"
+            ),
+        }
+        _ensure_scorecam_generation_config(output_directory, scorecam_config)
     for subset in subsets:
         frame = frames[subset]
         for row_number, ((_, row), image_path) in enumerate(
@@ -325,9 +391,16 @@ def main() -> None:
                 "subset": args.subset,
                 "scorecam_batch_size": args.scorecam_batch_size,
                 "scorecam_score_space": args.scorecam_score_space,
-                "cam_layer": models.target_layer_name or "auto_final_conv",
+                "cam_layer": (
+                    models.actual_target_layer_name
+                    if args.cam_method == "scorecam"
+                    else models.target_layer_name or "auto_final_conv"
+                ),
                 "cam_feature_shape": (
-                    "x".join(map(str, models.target_feature_shape))
+                    "x".join(map(str, models.actual_target_feature_shape))
+                    if args.cam_method == "scorecam"
+                    and models.actual_target_feature_shape is not None
+                    else "x".join(map(str, models.target_feature_shape))
                     if models.target_feature_shape is not None
                     else "auto"
                 ),
